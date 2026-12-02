@@ -26,6 +26,16 @@ const FACTS = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'verified-facts
 const MODEL = process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-4-5';
 const DRY_RUN = process.env.DRY_RUN === '1';
 
+/*
+ * temperature を送ってよいモデル。Opus 4.7 以降・Sonnet 5 以降・Haiku 5.5 などは
+ * temperature を付けると 400 になるので、Variables の ANTHROPIC_MODEL で新しいモデルに
+ * 替えたときは送らない（考える分の出力もあるので max_tokens も大きめにしてある）。
+ */
+const ACCEPTS_TEMPERATURE = /^claude-(haiku-4-5|sonnet-4-[56]|opus-4-[156])(-|$)/.test(MODEL);
+
+/** まだ書いていない題材がこの数以下になったら、Actions に警告を出す */
+const TOPICS_WARN_AT = 7;
+
 /* ───────────── ユーティリティ ───────────── */
 
 /** 日本時間の今日（Actions は UTC で動くため必ず JST に直す） */
@@ -280,15 +290,45 @@ function validate(article, existing) {
   }
 
   /*
-   * 「刷毛」「串打ち」は否定形なら正しい（刷毛では塗らない／串は打たない）。
-   * 肯定形で書かれている文だけを弾く。
+   * 「刷毛」は否定形なら正しい（鰻も焼き鳥も刷毛では塗らない）。肯定形で書かれている文だけを弾く。
+   * 「串打ち」は鰻の話のときだけ弾く（鰻は串を打って焼かない）。焼き鳥は「串は手で刺している」
+   * （data/verified-facts.json）ので、焼き鳥の串打ちは正しい。以前はどちらも弾いていたため、
+   * 題材「串を手で刺すということ（焼き鳥 串打ち 手作業）」が 11/25・11/29 に必ず落ちていた。
+   * 文の中に鰻・焼き鳥のどちらがあるかで決め、どちらも無い文は、本文でそれより前にいちばん近く
+   * 出てきたほうとみなす（どちらも無ければ鰻とみなして弾く）。
    */
-  for (const sentence of body.split(/[。\n]/)) {
-    if (!/刷毛|串を打|串打ち/.test(sentence)) continue;
-    const negated = /ではなく|ではありません|ません|しない|使わ(ず|ない)|なく、/.test(sentence);
-    if (!negated) {
-      errors.push(`「${sentence.trim().slice(0, 34)}」— 刷毛塗り・串打ちは当店の焼き方ではありません`);
-      break;
+  {
+    const UNAGI = /鰻|うなぎ|ウナギ|蒲焼|白焼/g;
+    const YAKITORI = /焼き鳥|やきとり|焼鳥|ヤキトリ|鶏|ねぎ串|ねぎま|ささみ|砂ずり|砂肝|手羽|せせり|ハツ|なんこつ|もも串/g;
+    const lastIndex = (re, s) => {
+      let at = -1;
+      for (const m of s.matchAll(re)) at = m.index;
+      return at;
+    };
+    let offset = 0;
+    for (const sentence of body.split(/[。\n]/)) {
+      const start = offset;
+      offset += sentence.length + 1;
+      const negated = /ではなく|ではありません|ません|しない|使わ(ず|ない)|なく、/.test(sentence);
+      if (negated) continue;
+      if (/刷毛/.test(sentence)) {
+        errors.push(`「${sentence.trim().slice(0, 34)}」— タレは刷毛で塗りません（鍋のタレにくぐらせます）`);
+        break;
+      }
+      if (!/串を打|串打ち/.test(sentence)) continue;
+      const hasUnagi = lastIndex(UNAGI, sentence) !== -1;
+      const hasYakitori = lastIndex(YAKITORI, sentence) !== -1;
+      let unagi;
+      if (hasUnagi !== hasYakitori) unagi = hasUnagi;
+      else if (hasUnagi && hasYakitori) unagi = true; // 両方ある文は、鰻の串打ちと読めるので弾く
+      else {
+        const before = body.slice(0, start);
+        unagi = lastIndex(UNAGI, before) >= lastIndex(YAKITORI, before);
+      }
+      if (unagi) {
+        errors.push(`「${sentence.trim().slice(0, 34)}」— 鰻は串を打って焼きません（串を手で刺すのは焼き鳥）`);
+        break;
+      }
     }
   }
 
@@ -437,18 +477,29 @@ async function generate(client, topic, existing, attempt, previous) {
       { role: 'assistant', content: previous.text },
       {
         role: 'user',
-        content: `この記事には次の問題がありました。指摘された箇所を直し（直しようのない文は削って）、同じJSON形式で全文を返してください。\n${previous.errors.map((f) => `- ${f}`).join('\n')}`,
+        content: [
+          'この記事には次の問題がありました。指摘された箇所を直し、同じJSON形式で全文を返してください。',
+          '- 「確認できている事実には記載されていません」などと、裏づけが無いと指摘された文は、言い換えずに削ってください。',
+          '- トリハルについての文を新しく書き足さないでください。理由・工夫・こだわり・様子の推測は、言い換えても同じ指摘になります。',
+          '- 分量が足りなくなったら、トリハルのこととしてではなく、一般的な料理の知識や行事の説明で補ってください。',
+          '',
+          '指摘：',
+          ...previous.errors.map((f) => `- ${f}`),
+        ].join('\n'),
       },
     );
   }
 
   const res = await client.messages.create({
     model: MODEL,
-    max_tokens: 6000,
-    temperature: attempt === 0 ? 0.85 : 0.7,
+    // 新しいモデルは考える分も出力に数えるので余裕を持たせる（使った分だけの課金）
+    max_tokens: 16000,
+    ...(ACCEPTS_TEMPERATURE ? { temperature: attempt === 0 ? 0.85 : 0.7 } : {}),
     system: buildSystemPrompt(),
     messages,
   });
+
+  if (res.stop_reason === 'max_tokens') throw new Error('出力が max_tokens で途中で切れました');
 
   return res.content
     .filter((b) => b.type === 'text')
@@ -508,7 +559,8 @@ const factCheckSchema = {
 async function factCheck(client, article) {
   const res = await client.messages.create({
     model: MODEL,
-    max_tokens: 2000,
+    // 新しいモデルは考える分も数えるので、2000 では最後まで終わらないことがある
+    max_tokens: 16000,
     system: buildFactCheckPrompt(),
     messages: [{ role: 'user', content: `次の記事を確認してください。\n\n# ${article.title}\n\n${article.body}` }],
     output_config: { format: { type: 'json_schema', schema: factCheckSchema } },
@@ -521,6 +573,59 @@ async function factCheck(client, article) {
     .map((b) => b.text)
     .join('');
   return JSON.parse(text).unsupported;
+}
+
+/** 本文の中で、中身の無い見出し（次の見出しか本文の終わりがすぐ来る）の数 */
+function emptySections(body) {
+  const lines = body.split('\n').filter((l) => l.trim());
+  let n = 0;
+  lines.forEach((l, i) => {
+    if (/^#{2,3}\s/.test(l) && (i === lines.length - 1 || /^#{2,3}\s/.test(lines[i + 1]))) n += 1;
+  });
+  return n;
+}
+
+/**
+ * 事実確認で裏づけが無いとされた文を、本文から取り除く。
+ *
+ * 11/12〜12/01 の失敗の大半は、書き直させるたびに別の推測の文が増えて3回とも落ちる形だった。
+ * 削るだけなら新しい主張は増えない。ただし、次のときは削らずに null を返し、書き直しに回す。
+ * - 指摘の文が本文に見つからない（言い換えられている）・短すぎる
+ * - 見出し・箇条書き・引用の行、またはリンクを含む文
+ * - 削った文のすぐ後ろの文が「つまり」「そのため」などで始まる（前の文を受けているので、意味が崩れる）
+ * - 中身の無い見出しができる
+ */
+function pruneSentences(body, sentences) {
+  const CONNECTIVE = /^(つまり|だからこそ|そのため|そのうえで|それゆえ|その結果|そうした|こうした|このように|そのように|これが|これは|それが|それは|この|その)/;
+  let out = body;
+  const removed = [];
+  for (const raw of sentences) {
+    const s = String(raw).trim().replace(/^[「『"]+|[」』"]+$/g, '').replace(/[。．]+$/, '').trim();
+    if (s.length < 8) return null;
+    const at = out.indexOf(s);
+    if (at === -1) return null;
+    const lineStart = out.lastIndexOf('\n', at - 1) + 1;
+    const nextNewline = out.indexOf('\n', at);
+    const lineEnd = nextNewline === -1 ? out.length : nextNewline;
+    if (/^\s*(#|-|\*|>|\d+\.)/.test(out.slice(lineStart, lineEnd))) return null;
+    const start = Math.max(lineStart, out.lastIndexOf('。', at - 1) + 1);
+    const period = out.indexOf('。', at + s.length);
+    const end = period !== -1 && period < lineEnd ? period + 1 : lineEnd;
+    const target = out.slice(start, end);
+    if (/\]\(/.test(target)) return null;
+    const following = out.slice(end, lineEnd).trimStart();
+    if (CONNECTIVE.test(following)) return null;
+    removed.push(target.trim());
+    out = out.slice(0, start) + out.slice(end);
+  }
+  out = out
+    .split('\n')
+    .map((l) => (/^\s*$/.test(l) ? '' : l))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (emptySections(out) > emptySections(body)) return null;
+  return { body: out, removed };
 }
 
 /* ───────────── main ───────────── */
@@ -542,8 +647,16 @@ async function main() {
 
   const topic = pickTopic(existing);
   if (!topic) {
-    console.log('すべてのトピックを書き終えています。scripts/topics.mjs に追加してください。');
+    // 何もせずに緑で終わると、題材が尽きたことに誰も気づかない。失敗にして知らせる
+    console.error('すべてのトピックを書き終えています。scripts/topics.mjs に題材を足してください。');
+    process.exitCode = 1;
     return;
+  }
+
+  const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
+  const remaining = topics.filter((t) => !usedIntents.has(t.intent)).length;
+  if (remaining <= TOPICS_WARN_AT) {
+    console.log(`::warning::まだ書いていない題材が残り${remaining}本です（今日の分を含む）。scripts/topics.mjs に題材を足してください。`);
   }
 
   console.log(`テーマ: ${topic.title}（${topic.category}／${topic.intent}）`);
@@ -573,10 +686,31 @@ async function main() {
 
     // 機械的な検証を通ったものだけ、事実確認にかける
     if (errors.length === 0) {
+      const describe = (list) => list.map((u) => `「${u.sentence.trim().slice(0, 40)}」— ${u.reason}`);
       try {
-        errors = (await factCheck(client, candidate)).map(
-          (u) => `「${u.sentence.trim().slice(0, 40)}」— ${u.reason}`,
-        );
+        let unsupported = await factCheck(client, candidate);
+        // 裏づけが無いとされた文は、まず削ってみる（書き直させると別の推測が増える）。
+        // 削った記事も機械の検証と事実確認を通ったときだけ使う
+        if (unsupported.length > 0) {
+          const pruned = pruneSentences(candidate.body, unsupported.map((u) => u.sentence));
+          if (pruned) {
+            const prunedCandidate = { ...candidate, body: pruned.body };
+            const prunedErrors = validate(prunedCandidate, existing);
+            if (prunedErrors.length === 0) {
+              const again = await factCheck(client, prunedCandidate);
+              console.log(
+                `裏づけの無い${pruned.removed.length}文を削りました（${attempt + 1}回目）: ${pruned.removed.map((s) => `「${s.slice(0, 40)}」`).join(' ')}` +
+                  `→ もう一度の事実確認で指摘 ${again.length}件`,
+              );
+              candidate = prunedCandidate;
+              text = JSON.stringify(prunedCandidate, null, 2);
+              unsupported = again;
+            } else {
+              console.log(`裏づけの無い文を削ると検証に通らないため、書き直しに回します: ${prunedErrors.join(' / ')}`);
+            }
+          }
+        }
+        errors = describe(unsupported);
       } catch (err) {
         console.warn(`事実確認に失敗しました（${attempt + 1}回目）: ${err.message}`);
         continue;
@@ -593,7 +727,8 @@ async function main() {
 
   if (!article) {
     console.error('3回試しましたが、公開できる記事になりませんでした。今日は投稿しません。');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const slug = slugify(topic.intent, topic.category);
@@ -629,7 +764,7 @@ async function main() {
   console.log(`タイトル: ${article.title}`);
 }
 
-export { validate, readExistingPosts };
+export { validate, readExistingPosts, pruneSentences };
 
 // 検証だけをテストから読み込めるよう、直接実行されたときだけ記事を生成する
 const isMain =

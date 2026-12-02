@@ -61,8 +61,11 @@ jobs:
             echo "新しい記事はありません。"
             exit 0
           fi
+          # Vercel のチームは、コミットの作者がチームのメンバーでないと公開を止めることがある
+          # （同じチームの白岩Works で "Git author actions must have access to the project on Vercel"）。
+          # 確実に通る、リポジトリの持ち主の GitHub の noreply アドレスを作者にする（名前は bot と分かるもの）
           git config user.name  "toriharu-bot"
-          git config user.email "actions@github.com"
+          git config user.email "283897447+xazre3-pudVaz-bicnem@users.noreply.github.com"
           git add content/blog
           NEW_FILE=$(git diff --cached --name-only --diff-filter=A | head -n 1)
           git commit -m "記事を追加: $(basename "${NEW_FILE:-新しい記事}" .md)"
