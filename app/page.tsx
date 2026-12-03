@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 
 import Hero from '@/components/sections/Hero';
+import TemporaryStoreNotice from '@/components/sections/TemporaryStoreNotice';
 import VoucherNotice from '@/components/sections/VoucherNotice';
 import Introduction from '@/components/sections/Introduction';
 import UnagiSection from '@/components/sections/UnagiSection';
@@ -34,6 +35,8 @@ export default function HomePage() {
   return (
     <>
       <Hero />
+      {/* 仮店舗での営業のお知らせ。日付で文言が変わる（data/temporary-store.ts） */}
+      <TemporaryStoreNotice />
       {/* 使える商品券の案内。期間外は何も出ない */}
       <VoucherNotice />
       <Introduction />

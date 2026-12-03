@@ -18,6 +18,8 @@
  * ───────────────────────────────────────────
  */
 
+import { jpDate, jstEndOf, jstStartOf } from '@/lib/jst';
+
 export type Voucher = {
   /** 発行元（見出しの改行位置にも使う） */
   issuer: string;
@@ -53,21 +55,6 @@ export const vouchers: Voucher[] = [
   },
 ];
 
-const DAY = 24 * 60 * 60 * 1000;
-const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
-
-/** 'YYYY-MM-DD' を、日本時間のその日の 0:00 として扱う */
-function jstStartOf(ymd: string) {
-  return new Date(`${ymd}T00:00:00+09:00`).getTime();
-}
-
-/** '2026-10-20' → '令和8年10月20日（火）'。year: false で年を省く */
-function jpDate(ymd: string, { year = true } = {}) {
-  const [y, m, d] = ymd.split('-').map(Number);
-  const w = WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
-  return `${year ? `令和${y - 2018}年` : ''}${m}月${d}日（${w}）`;
-}
-
 /**
  * いま使える商品券と、画面に出すための文言。期間外なら null。
  * 静的に書き出したページでも期間どおりに切り替わるよう、必ず描画のたびに呼ぶこと
@@ -75,7 +62,7 @@ function jpDate(ymd: string, { year = true } = {}) {
  */
 export function currentVoucher(now: Date = new Date()) {
   const t = now.getTime();
-  const v = vouchers.find((x) => t >= jstStartOf(x.startsOn) && t < jstStartOf(x.endsOn) + DAY);
+  const v = vouchers.find((x) => t >= jstStartOf(x.startsOn) && t < jstEndOf(x.endsOn));
   if (!v) return null;
 
   const fullName = `${v.issuer}${v.name}`;

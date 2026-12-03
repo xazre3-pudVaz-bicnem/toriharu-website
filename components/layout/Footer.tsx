@@ -1,9 +1,12 @@
 import Link from 'next/link';
 import { navItems } from '@/data/nav';
 import { shop } from '@/data/shop';
+import { temporaryStoreNotice } from '@/data/temporary-store';
 
 export default function Footer() {
   const year = 2026;
+  // 住所のすぐ下に、仮店舗のお知らせを添える（data/temporary-store.ts）
+  const notice = temporaryStoreNotice();
 
   return (
     <footer className="bg-sumi text-kinari">
@@ -32,6 +35,16 @@ export default function Footer() {
                 定休日 {shop.hours.closedLabel}
               </p>
             </address>
+
+            {notice && (
+              <div className="mt-8 max-w-[30rem] text-sm leading-relaxed">
+                <p className="text-[0.7rem] tracking-[0.2em] text-honoo">お知らせ</p>
+                <p className="mt-2 opacity-85">{notice.summary}</p>
+                <Link href={notice.href} className="rule-link mt-3 text-honoo">
+                  詳しく
+                </Link>
+              </div>
+            )}
 
             <div className="mt-8 flex flex-wrap items-center gap-6 text-sm">
               <a

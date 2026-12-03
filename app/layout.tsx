@@ -8,6 +8,7 @@ import JsonLd from '@/components/ui/JsonLd';
 import { localBusinessJsonLd, websiteJsonLd } from '@/lib/jsonld';
 import { defaultDescription, isPublic, siteName, siteUrl } from '@/lib/site';
 import { shop } from '@/data/shop';
+import { temporaryStoreNotice } from '@/data/temporary-store';
 
 /*
  * Webフォントは見出しの明朝だけ。本文は端末の標準ゴシック（app/globals.css）。
@@ -67,12 +68,15 @@ export const viewport: Viewport = {
 };
 
 /**
- * 期間限定の案内（data/vouchers.ts）を期間どおりに出し入れするため、
+ * 期間限定の案内（data/vouchers.ts・data/temporary-store.ts）を期間どおりに出し入れするため、
  * ページを1時間ごとに作り直す。外すと、期間が過ぎても次のデプロイまで表示が残る。
  */
 export const revalidate = 3600;
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
+  // 仮店舗のお知らせ。日付で文言が変わるので、描画のたびに決めてヘッダーの帯に渡す
+  const notice = temporaryStoreNotice();
+
   return (
     <html lang="ja" className={serif.variable}>
       <body>
@@ -82,7 +86,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         >
           本文へスキップ
         </a>
-        <Header />
+        <Header notice={notice && { href: notice.href, short: notice.short, summary: notice.summary }} />
         <main id="main">{children}</main>
         <Footer />
         <JsonLd data={localBusinessJsonLd()} />

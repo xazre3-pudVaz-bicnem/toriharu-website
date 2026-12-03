@@ -1,6 +1,8 @@
+import Link from 'next/link';
 import Reveal from '@/components/ui/Reveal';
 import SectionLabel from '@/components/ui/SectionLabel';
 import { shop } from '@/data/shop';
+import { temporaryStoreNotice } from '@/data/temporary-store';
 import { currentVoucher } from '@/data/vouchers';
 
 type Props = {
@@ -13,6 +15,7 @@ type Props = {
 
 export default function ShopInfo({ index, heading = '店舗情報', mapClassName = 'h-[58svh] md:h-[70svh]' }: Props) {
   const voucher = currentVoucher();
+  const temporaryStore = temporaryStoreNotice();
 
   return (
     <section className="washi-grain relative bg-washi px-5 py-24 md:px-10 md:py-36">
@@ -38,6 +41,18 @@ export default function ShopInfo({ index, heading = '店舗情報', mapClassName
                       {shop.address.full}
                       <br />
                       <span className="opacity-70">{shop.landmark}</span>
+                      {/* 仮店舗のお知らせ（data/temporary-store.ts）。住所を見て来られる方に向けて */}
+                      {temporaryStore && (
+                        <span className="mt-3 block text-[0.82rem] leading-[1.9] text-tan">
+                          {temporaryStore.summary}
+                          <Link
+                            href={temporaryStore.href}
+                            className="ml-2 underline decoration-1 underline-offset-[0.28em]"
+                          >
+                            詳しく
+                          </Link>
+                        </span>
+                      )}
                     </>
                   ),
                 },

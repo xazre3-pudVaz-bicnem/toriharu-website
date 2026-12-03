@@ -6,6 +6,7 @@ import Reveal from '@/components/ui/Reveal';
 import SectionLabel from '@/components/ui/SectionLabel';
 import JsonLd from '@/components/ui/JsonLd';
 import ShopInfo from '@/components/sections/ShopInfo';
+import TemporaryStoreNotice from '@/components/sections/TemporaryStoreNotice';
 import { buildMetadata } from '@/lib/seo';
 import { breadcrumbJsonLd } from '@/lib/jsonld';
 import { photos } from '@/data/photos';
@@ -54,6 +55,9 @@ export default function AccessPage() {
         crumbs={crumbs}
         position="center 40%"
       />
+
+      {/* 仮店舗での営業のお知らせ。ヘッダーの帯や住所の注記は、ここ（#temporary-store）へリンクしている */}
+      <TemporaryStoreNotice placement="access" />
 
       <ShopInfo heading="店舗情報" mapClassName="h-[62svh] md:h-[78svh]" />
 

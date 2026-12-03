@@ -4,6 +4,7 @@
  * （画面に無い質問を構造化データに入れない）
  */
 
+import { temporaryStoreNotice } from '@/data/temporary-store';
 import { currentVoucher } from '@/data/vouchers';
 
 export type FaqItem = {
@@ -59,18 +60,26 @@ export const faqItems: FaqItem[] = [
 ];
 
 /**
- * 画面と FAQPage に出す一覧。
- * 使える商品券がある期間だけ、その質問をクレジットカードの質問のあとに差し込みます
- * （data/vouchers.ts）。期間が過ぎると自動で消えます。
+ * 画面と FAQPage に出す一覧。期間の決まった案内は、その期間だけ差し込みます。
+ *
+ * - 仮店舗のお知らせ（data/temporary-store.ts）… いちばん上。文言は日付で変わる
+ * - 使える商品券（data/vouchers.ts）… クレジットカードの質問のあと。期間が過ぎると消える
  */
 export function getFaqItems(): FaqItem[] {
-  const voucher = currentVoucher();
-  if (!voucher) return faqItems;
+  let items = faqItems;
 
-  const item: FaqItem = {
-    q: `${voucher.fullName}は使えますか。`,
-    a: `ご利用いただけます。トリハルは「${voucher.edition} ${voucher.fullName}」の取扱店舗です。ご利用期間は${voucher.start}〜${voucher.end}です。${voucher.note}`,
-  };
-  const at = faqItems.findIndex((f) => f.q.startsWith('クレジットカード')) + 1;
-  return [...faqItems.slice(0, at), item, ...faqItems.slice(at)];
+  const voucher = currentVoucher();
+  if (voucher) {
+    const item: FaqItem = {
+      q: `${voucher.fullName}は使えますか。`,
+      a: `ご利用いただけます。トリハルは「${voucher.edition} ${voucher.fullName}」の取扱店舗です。ご利用期間は${voucher.start}〜${voucher.end}です。${voucher.note}`,
+    };
+    const at = items.findIndex((f) => f.q.startsWith('クレジットカード')) + 1;
+    items = [...items.slice(0, at), item, ...items.slice(at)];
+  }
+
+  const temporaryStore = temporaryStoreNotice();
+  if (temporaryStore) items = [temporaryStore.faq, ...items];
+
+  return items;
 }
