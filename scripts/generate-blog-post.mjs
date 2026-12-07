@@ -147,11 +147,70 @@ export const topicId = (t) => t.id || slugify(t.intent, t.category);
 export const AUTO_TOPIC_MAX_FAILURES = 2;
 
 /**
+ * 季節の題材を選んでよい期間（日本時間の月日。from〜to の両端を含む。年をまたぐ期間は from > to）。
+ * 題材の題名か検索語にこの語があれば、この期間の外の日には選ばない（retired にはしない。次の季節にまた選べる）。
+ * 2026-12-07 夜：Claude が足した季節の題材（花見・七夕など）が、季節外れの日に記事になるのを防ぐ（期間は依頼の側で決めたもの）。
+ * 用意した題材（scripts/topics.mjs）にも、保存ずみの足した題材にも、読み込むときにこの語で当てる（保存の中身は書き換えない）。
+ * ここに無い季節の題材は、題材を出させるときに Claude が出した期間（題材の season）を使う
+ */
+export const SEASON_WINDOWS = [
+  { name: '冬至', words: ['冬至'], from: '12-01', to: '12-22' },
+  { name: '節分', words: ['節分', '恵方巻'], from: '01-15', to: '02-03' },
+  { name: '花見', words: ['花見'], from: '03-10', to: '04-15' },
+  { name: 'こどもの日', words: ['こどもの日', '子どもの日', '子供の日', '端午'], from: '04-20', to: '05-05' },
+  { name: '七夕', words: ['七夕'], from: '06-20', to: '07-07' },
+  { name: '土用の丑の日', words: ['土用の丑', '丑の日'], from: '07-10', to: '07-31' },
+  { name: '月見', words: ['月見', '十五夜', '中秋'], from: '09-01', to: '09-30' },
+];
+/** 季節の期間の長さの上限（日）。これより長い期間は季節の題材として扱わない（形の誤りとして候補を捨てる） */
+export const SEASON_WINDOW_MAX_DAYS = 92;
+
+const MONTH_DAY = /^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/;
+/** 月日（MM-DD）を、うるう年の1月1日から数えた日（0〜365）に。ありえない日（02-30 など）は null */
+function dayOfYear(md) {
+  if (typeof md !== 'string' || !MONTH_DAY.test(md)) return null;
+  const [m, d] = md.split('-').map(Number);
+  const t = Date.UTC(2024, m - 1, d);
+  if (new Date(t).getUTCMonth() !== m - 1) return null;
+  return Math.round((t - Date.UTC(2024, 0, 1)) / 86400000);
+}
+
+/** 期間 { from, to }（MM-DD）が正しい形か：ありえる日で、長さが SEASON_WINDOW_MAX_DAYS 日まで */
+export function isSeasonWindow(w) {
+  if (!w || typeof w !== 'object') return false;
+  const a = dayOfYear(w.from);
+  const b = dayOfYear(w.to);
+  if (a === null || b === null) return false;
+  return ((b - a + 366) % 366) + 1 <= SEASON_WINDOW_MAX_DAYS;
+}
+
+/**
+ * 題材を選んでよい期間。題名・検索語に SEASON_WINDOWS の語があればその期間（決まった期間が先）。
+ * 無ければ題材の season（Claude が出した期間。保存のときに確かめてある）。どちらも無ければ null（いつでも選べる）
+ */
+export function seasonWindowOf(t) {
+  const text = `${t?.title ?? ''} ${t?.intent ?? ''}`.normalize('NFKC');
+  const hit = SEASON_WINDOWS.find((s) => s.words.some((w) => text.includes(w)));
+  if (hit) return { from: hit.from, to: hit.to };
+  if (isSeasonWindow(t?.season)) return { from: t.season.from, to: t.season.to };
+  return null;
+}
+
+/** その日（YYYY-MM-DD、日本時間）に選んでよい題材か（季節の期間の中か、季節の題材でない） */
+export function inSeason(t, date) {
+  const w = seasonWindowOf(t);
+  if (!w) return true;
+  const md = String(date).slice(5, 10);
+  return w.from <= w.to ? md >= w.from && md <= w.to : md >= w.from || md <= w.to;
+}
+
+/**
  * 使える「足した題材」（blog/state/topics-auto.json）を、使う順に並べる。
  * まだ書いていない・retired でない・その日に落ちていない・検査に落ちた回数が AUTO_TOPIC_MAX_FAILURES 未満のもの。
+ * date（YYYY-MM-DD）を渡したときは、その日に季節の期間の外の題材も除く（inSeason。retired にはしない）。
  * 古い順（createdAt）。一度落ちたものは、落ちていないものの後ろへ（落ちた日の古い順）。
  */
-export function usableAutoTopics(autoTopics, existing, { exclude = new Set(), failures = [] } = {}) {
+export function usableAutoTopics(autoTopics, existing, { exclude = new Set(), failures = [], date } = {}) {
   const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
   const usedSlugs = new Set(existing.map((p) => p.slug));
   const staticIntents = new Set(topics.map((t) => t.intent));
@@ -167,6 +226,7 @@ export function usableAutoTopics(autoTopics, existing, { exclude = new Set(), fa
     .filter((t) => t && t.intent && t.category && t.title && !t.retired)
     .filter((t) => !usedIntents.has(t.intent) && !staticIntents.has(t.intent) && !usedSlugs.has(topicId(t)))
     .filter((t) => !exclude.has(topicId(t)) && (failed.get(topicId(t))?.count ?? 0) < AUTO_TOPIC_MAX_FAILURES)
+    .filter((t) => !date || inSeason(t, date))
     .map((t) => ({ t, f: failed.get(topicId(t)) }))
     .sort((a, b) => {
       if (Boolean(a.f) !== Boolean(b.f)) return a.f ? 1 : -1;
@@ -179,10 +239,16 @@ export function usableAutoTopics(autoTopics, existing, { exclude = new Set(), fa
     .map(({ t }) => ({ ...t, source: 'auto' }));
 }
 
-/** まだ書いていない題材の数（用意した題材＋使える足した題材）。題材を足すかどうか（30本未満）に使う */
-export function countUnusedTopics(existing, autoTopics = [], failures = []) {
+/**
+ * まだ書いていない題材の数（用意した題材＋使える足した題材）。題材を足すかどうか（30本未満）に使う。
+ * date を渡したときは、その日に季節の期間の外の題材を数えない（いま記事にできる題材の数。季節が来れば、また数える）
+ */
+export function countUnusedTopics(existing, autoTopics = [], failures = [], date) {
   const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
-  return topics.filter((t) => !usedIntents.has(t.intent)).length + usableAutoTopics(autoTopics, existing, { failures }).length;
+  return (
+    topics.filter((t) => !usedIntents.has(t.intent) && (!date || inSeason(t, date))).length +
+    usableAutoTopics(autoTopics, existing, { failures, date }).length
+  );
 }
 
 /**
@@ -190,12 +256,13 @@ export function countUnusedTopics(existing, autoTopics = [], failures = []) {
  * 1. scripts/topics.mjs（人が用意した題材）を先に、これまでどおりの選び方で（直近3本と別カテゴリを優先・日付で決定的に）。
  * 2. 書き終えたら、Claude が足した題材（autoTopics）を古い順に（直近3本と別カテゴリのものがあれば先に）。
  * 3. どちらも無ければ null。
+ * どちらも、その日に季節の期間の外の題材（冬至・花見・七夕など。SEASON_WINDOWS と題材の season）は選ばない（retired にはしない。次の季節に選ぶ）。
  * exclude は、その日に検査に通らなかった題材の id（同じ日に同じ題材を試さない。予備の回・同じ回の2つ目以降）。
  * offset は、日付で選ぶ位置をずらす数（ふだんは 0。0 のときは、これまでと同じ題材になる）。
  */
 export function pickTopic(existing, { date = todayJst(), offset = 0, exclude = new Set(), autoTopics = [], failures = [] } = {}) {
   const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
-  const unused = topics.filter((t) => !usedIntents.has(t.intent) && !exclude.has(topicId(t)));
+  const unused = topics.filter((t) => !usedIntents.has(t.intent) && !exclude.has(topicId(t)) && inSeason(t, date));
   // カテゴリが連続しないよう、直近の記事と別カテゴリを優先する
   const recentCategories = existing.slice(-3).map((p) => p.file);
 
@@ -209,7 +276,7 @@ export function pickTopic(existing, { date = todayJst(), offset = 0, exclude = n
     return pool[(seed + offset) % pool.length];
   }
 
-  const auto = usableAutoTopics(autoTopics, existing, { exclude, failures });
+  const auto = usableAutoTopics(autoTopics, existing, { exclude, failures, date });
   if (auto.length === 0) return null;
   return auto.find((t) => !recentCategories.some((f) => f.includes(`-${t.category}-`))) ?? auto[0];
 }
@@ -915,9 +982,9 @@ async function writePost(run) {
       }
       let topic = pickTopic(existing, { date, offset: topicOffset, exclude, autoTopics, failures });
       if (!topic && replenish && !replenished) {
-        // まだ書いていない題材が1つも無い → この場で1回だけ題材を足してから選び直す（ふだんは毎朝の slot=topics が先に足している）
+        // 今日選べる題材が1つも無い（使い切った・残りが季節の期間の外）→ この場で1回だけ題材を足してから選び直す（ふだんは毎朝の slot=topics が先に足している）
         replenished = true;
-        log.log('まだ書いていない題材がありません。題材を足します（scripts/blog-topics.mjs）');
+        log.log('まだ書いていない題材のうち、今日選べるものがありません。題材を足します（scripts/blog-topics.mjs）');
         const r = await replenish({ existing }).catch((e) => ({ status: 'failed', reason: e instanceof Error ? e.message : String(e) }));
         run.about.replenish = { status: r.status, reason: r.reason, added: Array.isArray(r.added) ? r.added.length : 0 };
         autoTopics = await store.listAutoTopics();
@@ -929,14 +996,14 @@ async function writePost(run) {
           return {
             status: 'failed',
             failureKind: 'no-topic',
-            reason: 'まだ書いていない題材がありません（scripts/topics.mjs の題材も、足した題材も使い切りました。題材を足す回の記録 blog/runs/<日付>/…-topics-… を見てください）。',
+            reason: 'まだ書いていない題材のうち、今日選べるものがありません（scripts/topics.mjs の題材も、足した題材も使い切ったか、残りが季節の期間の外です。題材を足す回の記録 blog/runs/<日付>/…-topics-… を見てください）。',
           };
         }
         log.warn('ほかに試せる題材がありません');
         break;
       }
 
-      const remaining = countUnusedTopics(existing, autoTopics, failures);
+      const remaining = countUnusedTopics(existing, autoTopics, failures, date);
       if (remaining <= TOPICS_WARN_AT) {
         log.log(`::warning::まだ書いていない題材が残り${remaining}本です（今日の分を含む）。30本を切ると、毎朝の slot=topics が Claude に題材を足させます。`);
       }

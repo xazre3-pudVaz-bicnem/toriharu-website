@@ -11,6 +11,8 @@
  * 2026-12-07 夕から：下書きにしない（落ちた記事は公開せず、同じ回のうちに別の題材で。最大3題材・時間の枠）・その日に落ちた題材は選ばない・
  * 題材を足す（scripts/blog-topics.mjs：30本未満で足す／30本以上は Claude を呼ばない・候補の確かめ・鍵・消さずに足す・失敗の記録・
  * 題材が尽きたらその場で足して公開・用意した題材が先）
+ * 2026-12-07 夜から：季節の題材は期間の外の日に選ばない（retired にしない・季節が来ればまた選ぶ）・Claude が出した期間の確かめ・
+ * 題材の呼び出しは考える量 medium・出力が上限（max_tokens）で止まったら途中の答えは使わず、候補を半分にして1度だけ頼み直す
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -35,6 +37,7 @@ import {
   TITLE_DICE_MAX,
   TOPICS_MIN_UNUSED,
   TOPICS_MODEL,
+  candidateSeason,
   checkTopicCandidate,
   intentsOverlap,
   recordTopicsRun,
@@ -52,10 +55,12 @@ import {
   canStartAnotherTopic,
   countUnusedTopics,
   fileStore,
+  inSeason,
   parsePostMeta,
   pickTopic,
   readExistingPosts,
   runDailyPost,
+  seasonWindowOf,
   similarity,
   slugify,
   todayJst,
@@ -128,9 +133,10 @@ function articleFromPrompt(prompt, { title, extra = '' } = {}) {
  * 偽の Claude クライアント。呼び出しを記録する。
  * write(prompt, n)：書く呼び出しへの返事（記事のオブジェクト）。check(article)：事実確認の返事（unsupported の配列）。
  * fail：常に投げる（API の失敗）。
- * topics(params, n)：題材を足す呼び出しへの返事（候補の配列）。topicsFail：題材を足す呼び出しだけ投げる
+ * topics(params, n)：題材を足す呼び出しへの返事（候補の配列）。topicsFail：題材を足す呼び出しだけ投げる。
+ * topicsStop(n)：題材を足す n 回目の呼び出しの stop_reason（max_tokens のときは、答えの JSON を途中で切って返す）
  */
-function fakeClient({ write, check = () => [], fail = false, topics: topicReply = () => [], topicsFail = false } = {}) {
+function fakeClient({ write, check = () => [], fail = false, topics: topicReply = () => [], topicsFail = false, topicsStop = () => 'end_turn' } = {}) {
   const calls = [];
   let writes = 0;
   let topicCalls = 0;
@@ -140,13 +146,15 @@ function fakeClient({ write, check = () => [], fail = false, topics: topicReply 
     if (params.output_config?.format?.schema?.properties?.topics) {
       topicCalls += 1;
       if (topicsFail) throw new Error('題材の API の試験用の失敗');
+      const stop = topicsStop(topicCalls);
+      const text = JSON.stringify({ topics: topicReply(params, topicCalls) });
       return {
-        stop_reason: 'end_turn',
-        usage: { input_tokens: 9000, output_tokens: 3000 },
-        // Haiku 5.5 などは、考える分のブロック（中身は空）が先頭に来る
+        stop_reason: stop,
+        usage: { input_tokens: 9000, output_tokens: stop === 'max_tokens' ? params.max_tokens : 3000 },
+        // Haiku 5.5 などは、考える分のブロック（中身は空）が先頭に来る。上限で止まった答えは、JSON の途中で切れている
         content: [
           { type: 'thinking', thinking: '', signature: 'test' },
-          { type: 'text', text: JSON.stringify({ topics: topicReply(params, topicCalls) }) },
+          { type: 'text', text: stop === 'max_tokens' ? text.slice(0, Math.floor(text.length * 0.6)) : text },
         ],
       };
     }
@@ -448,10 +456,11 @@ await test('モデルごとの設定：Haiku 4.5 は effort なし・Haiku 5.5 �
   }
 });
 
-await test('題材：offset 0 はもとの選び方と同じ・offset 1 は別の題材', () => {
+await test('題材：offset 0 はもとの選び方（その日に季節の期間の外の題材を除く）と同じ・offset 1 は別の題材', () => {
   const existing = readExistingPosts(makeContentDir());
   const used = new Set(existing.map((p) => p.intent));
-  const unused = topics.filter((t) => !used.has(t.intent));
+  const unused = topics.filter((t) => !used.has(t.intent) && inSeason(t, DATE));
+  assert.equal(topics.filter((t) => !used.has(t.intent)).length - unused.length, 1, '4月10日は「土用の丑の日とうなぎ」（7/10〜7/31）だけが季節の外');
   const recent = existing.slice(-3).map((p) => p.file);
   const preferred = unused.filter((t) => !recent.some((f) => f.includes(`-${t.category}-`)));
   const pool = preferred.length > 0 ? preferred : unused;
@@ -668,7 +677,7 @@ await test(`題材が ${TOPICS_MIN_UNUSED} 本以上なら Claude を呼ばな�
   const r = await replenishTopics({ ops, client, facts, existing: await store.listExisting(), now: NOW, log: quiet });
   assert.equal(r.status, 'skipped', r.reason);
   assert.equal(client.calls.length, 0);
-  assert.equal(r.unusedBefore, topics.length);
+  assert.equal(r.unusedBefore, topics.length - 1, '今日選べる題材だけ数える（4月は「土用の丑の日とうなぎ」を数えない）');
   assert.ok(!ops.files.has(TOPICS_LOCK_PATH));
   assert.ok(!ops.files.has(AUTO_TOPICS_PATH));
   const p = await recordTopicsRun(ops, r, { now: NOW });
@@ -676,7 +685,7 @@ await test(`題材が ${TOPICS_MIN_UNUSED} 本以上なら Claude を呼ばな�
   assert.equal(JSON.parse(ops.files.get(p).body).addedCount, 0);
 });
 
-await test('題材を足す：30本未満なら候補を出させ、確かめて保存（消さずに足す・2回まで・鍵は消える・題材は Haiku 5.5・effort high・ストリーミング）', async () => {
+await test('題材を足す：30本未満なら候補を出させ、確かめて保存（消さずに足す・2回まで・鍵は消える・題材は Haiku 5.5・effort medium・ストリーミング）', async () => {
   const { store, ops } = topicsSetup();
   const old = { id: 'shokunin-oldauto', category: 'shokunin', title: '前に足した題材の試験', intent: '前に 足した 題材', searchIntent: '前に足した題材を確かめたい人', angle: '試験の題材です。前に足した題材が消えないことを確かめる。', factsUsed: ['F1'], source: 'auto', createdAt: '2031-01-01T00:00:00.000Z' };
   await ops.create(AUTO_TOPICS_PATH, JSON.stringify({ version: 1, topics: [old] }), 'application/json');
@@ -690,7 +699,7 @@ await test('題材を足す：30本未満なら候補を出させ、確かめて
   assert.equal(r.added.length, GOOD_TOPICS.length);
   assert.equal(r.rejected.length, BAD_TOPICS.length + GOOD_TOPICS.length + BAD_TOPICS.length, '2回目の同じ候補は、1回目に足した題材と重なる');
   assert.equal(r.unusedBefore, 1);
-  assert.equal(r.unusedAfter, 1 + GOOD_TOPICS.length);
+  assert.equal(r.unusedAfter, 1 + GOOD_TOPICS.length - 1, '「冬至のころの食卓」（12/1〜12/22）は4月には数えない');
   assert.deepEqual(r.usage, { input_tokens: 18000, output_tokens: 6000 });
   assert.ok(!ops.files.has(TOPICS_LOCK_PATH), '鍵は消える');
   const saved = JSON.parse(ops.files.get(AUTO_TOPICS_PATH).body);
@@ -698,18 +707,24 @@ await test('題材を足す：30本未満なら候補を出させ、確かめて
   assert.deepEqual(saved.topics[0], old, '前の題材は消さない（今の確かめに通るので retired も付かない）');
   assert.deepEqual(r.retired, []);
   assert.deepEqual(saved.topics.slice(1).map((t) => t.title), GOOD_TOPICS.map((t) => t.title));
-  // 題材だけのモデル（Haiku 5.5：max_tokens 64000・effort high・temperature は送らない・ストリーミング）＋構造化出力
+  // 季節の題材には期間を付けて保存する（決まった季節の語＝冬至）。季節に結びつかない題材には付けない
+  assert.deepEqual(saved.topics.find((t) => t.title === '冬至のころの食卓').season, { from: '12-01', to: '12-22' });
+  assert.ok(saved.topics.filter((t) => t.title !== '冬至のころの食卓').every((t) => t.season === undefined));
+  // 題材だけのモデル（Haiku 5.5：max_tokens 64000・effort medium・temperature は送らない・ストリーミング）＋構造化出力
   const params = client.calls[0].params;
   assert.equal(TOPICS_MODEL, 'claude-haiku-5-5');
   assert.equal(params.model, 'claude-haiku-5-5');
   assert.equal(params.max_tokens, 64000);
-  assert.equal(params.output_config.effort, 'high');
+  assert.equal(params.output_config.effort, 'medium');
   assert.equal(params.temperature, undefined);
   assert.ok(client.calls.every((c) => c.streamed), 'ストリーミングで呼ぶ');
   assert.ok(params.output_config.format.schema.properties.topics);
   // 題材のモデルを Haiku 4.5 にしたときは、書き手と同じ設定（effort は送らない）
   assert.deepEqual(topicSettings('claude-haiku-4-5'), { max_tokens: 16000, temperature: 0.85 });
   assert.deepEqual(params.output_config.format.schema.properties.topics.items.properties.category.enum, CATEGORIES);
+  // 季節の期間も出させる（構造化出力の必須の項目・プロンプトに決まった期間）
+  assert.ok(['seasonFrom', 'seasonTo'].every((k) => params.output_config.format.schema.properties.topics.items.required.includes(k)));
+  assert.ok(params.messages[0].content.includes('花見 03-10〜04-15'));
   // 渡すもの：番号つきの事実・書いてはいけないこと・既存の記事と題材・ページの受け持ち・日付と季節
   assert.match(params.system, /\[F1\] /);
   assert.ok(params.system.includes(facts.forbidden[0]));
@@ -744,7 +759,7 @@ await test('前に足した題材も、いまの確かめで見直す：通ら�
   const r = await replenishTopics({ ops, client, facts, existing, now: NOW, log: quiet });
   assert.equal(r.status, 'skipped', r.reason);
   assert.equal(client.calls.length, 0);
-  assert.equal(r.unusedBefore, topics.length + 1, 'retired は数えない');
+  assert.equal(r.unusedBefore, topics.length - 1 + 1, 'retired は数えない（4月なので「土用の丑の日とうなぎ」も数えない）');
   assert.deepEqual(r.retired.map((x) => x.id).sort(), [badAngle.id, dupStatic.id, dupOlder.id].sort());
   const why = (id) => r.retired.find((x) => x.id === id).reasons.join(' / ');
   assert.match(why(badAngle.id), /推測させる/);
@@ -903,6 +918,117 @@ await test('用意した題材が先・足した題材は古い順（直近3本�
   // 書いた足した題材は使わない
   const written = [...used, { file: '2031-04-09-season-a1.md', slug: 'season-a1', title: '足した題材A', intent: 'あ い' }];
   assert.ok(!usableAutoTopics(auto, written).some((t) => t.id === 'season-a1'));
+});
+
+await test('季節の題材：期間の外の日は選ばない（retired にしない）・季節が来ればまた選ぶ（12/20：花見は選ばない・冬至は選ぶ）', () => {
+  const used = allStaticUsed();
+  // 2026-12-07 の本番で足した題材と同じ形（季節の期間は保存していない。読み込むときに題名・検索語の語で当てる）
+  const hanami = { id: 'season-dimi3z', category: 'season', title: '花見に持っていく食べ物', intent: '花見 持ち帰り 食べ物', angle: 'x', source: 'auto', createdAt: '2026-12-07T10:13:59.000Z' };
+  const toji = { id: 'season-qp0tq0', category: 'season', title: '冬至の日の食べもの', intent: '冬至 食べ物 由来', angle: 'x', source: 'auto', createdAt: '2026-12-07T10:14:00.000Z' };
+  // 花見のほうが古い（ふだんは先に選ぶ）が、12/20 は花見の期間（3/10〜4/15）の外
+  assert.equal(pickTopic(used, { date: '2026-12-20', autoTopics: [hanami, toji] }).id, toji.id);
+  assert.equal(pickTopic(used, { date: '2026-12-20', autoTopics: [hanami] }), null, '花見しか無ければ選ばない');
+  assert.equal(pickTopic(used, { date: '2027-03-20', autoTopics: [hanami, toji] }).id, hanami.id, '季節が来れば選ぶ');
+  assert.equal(pickTopic(used, { date: '2026-12-23', autoTopics: [toji] }), null, '冬至の期間（12/1〜12/22）の次の日は選ばない');
+  assert.equal(pickTopic(used, { date: '2027-12-01', autoTopics: [toji] }).id, toji.id, '次の年の期間にまた選ぶ');
+  // 印は付けない・題材は変えない。日付を渡さなければ両方「使える」。数えるのは今日選べるものだけ
+  assert.equal(hanami.retired, undefined);
+  assert.deepEqual(usableAutoTopics([hanami, toji], used).map((t) => t.id), [hanami.id, toji.id]);
+  assert.deepEqual(usableAutoTopics([hanami, toji], used, { date: '2026-12-20' }).map((t) => t.id), [toji.id]);
+  assert.equal(countUnusedTopics(used, [hanami, toji], [], '2026-12-20'), 1);
+  assert.equal(countUnusedTopics(used, [hanami, toji], [], '2027-04-01'), 1);
+  assert.equal(countUnusedTopics(used, [hanami, toji]), 2);
+  // 用意した題材にも語で当てる：「土用の丑の日とうなぎ」は 7/10〜7/31 だけ
+  const doyo = topics.find((t) => t.intent === '土用の丑の日 うなぎ 由来');
+  const exceptDoyo = used.filter((p) => p.intent !== doyo.intent);
+  assert.deepEqual(seasonWindowOf(doyo), { from: '07-10', to: '07-31' });
+  assert.equal(pickTopic(exceptDoyo, { date: '2026-12-20' }), null);
+  assert.equal(pickTopic(exceptDoyo, { date: '2026-12-20', autoTopics: [hanami, toji] }).id, toji.id, '用意した題材が季節の外なら、足した題材から');
+  assert.equal(pickTopic(exceptDoyo, { date: '2027-07-20' }), doyo);
+  // 決まった期間（依頼の側の期間）。題名か検索語のどちらかに語があれば当てる
+  const w = (title, intent = '試験 検索語') => seasonWindowOf({ title, intent });
+  assert.deepEqual(w('冬至の日の食べもの'), { from: '12-01', to: '12-22' });
+  assert.deepEqual(w('節分の夜に囲む食べ物'), { from: '01-15', to: '02-03' });
+  assert.deepEqual(w('花見に持っていく食べ物'), { from: '03-10', to: '04-15' });
+  assert.deepEqual(w('こどもの日に食べるもの'), { from: '04-20', to: '05-05' });
+  assert.deepEqual(w('七夕の食べものと行事'), { from: '06-20', to: '07-07' });
+  assert.deepEqual(w('試験の題名', '土用の丑の日 うなぎ 由来'), { from: '07-10', to: '07-31' });
+  assert.deepEqual(w('中秋の名月と月見の食べ物'), { from: '09-01', to: '09-30' });
+  assert.equal(w('焼き鳥の部位を並べて知る', '焼き鳥 部位 一覧'), null);
+  // 年をまたぐ期間（Claude が出した期間）
+  const yearEnd = { title: '試験の題名', intent: '試験 検索語', season: { from: '12-20', to: '01-05' } };
+  assert.ok(inSeason(yearEnd, '2026-12-25') && inSeason(yearEnd, '2027-01-05'));
+  assert.ok(!inSeason(yearEnd, '2027-01-06') && !inSeason(yearEnd, '2026-12-19'));
+});
+
+await test('季節の題材：Claude が出した期間を確かめて保存（決まった季節の語はその期間が先・形が違う期間は捨てる）', () => {
+  const existingPosts = readExistingPosts(makeContentDir(allStaticUsed()));
+  const base = { searchIntent: '試験の候補の検索意図の説明です', factsUsed: ['F1'] };
+  const hina = { ...base, category: 'season', title: 'ひな祭りの行事食', intent: 'ひな祭り 行事食 由来', angle: 'ひな祭りの行事食の一般的な説明。由来は諸説あるので断定しない。', seasonFrom: '02-15', seasonTo: '03-03' };
+  const hanamiNoWin = { ...base, category: 'season', title: '花見の席の持ち寄り', intent: '花見 持ち寄り 選び方', angle: '花見に持ち寄る食べ物の一般論。場所は書かない。', seasonFrom: '', seasonTo: '' };
+  const hanamiOther = { ...base, category: 'season', title: '夜桜の楽しみ方', intent: '夜桜 花見 楽しみ', angle: '夜の花見の一般論。場所は書かない。', seasonFrom: '02-01', seasonTo: '02-20' };
+  const plain = { ...base, category: 'yakitori', title: 'ねぎまという串の名前', intent: 'ねぎま 名前 由来', angle: '一般的な説明。名前の由来は諸説あるので断定しない。', seasonFrom: '', seasonTo: '' };
+  const oneSide = { ...base, category: 'season', title: '秋の夜長の食卓', intent: '秋 夜長 食卓', angle: '秋の夜の食卓の一般論。', seasonFrom: '10-01', seasonTo: '' };
+  const noDate = { ...base, category: 'season', title: '桃の節句の食卓', intent: '桃の節句 食卓 由来', angle: '桃の節句の行事食の一般論。', seasonFrom: '02-30', seasonTo: '03-03' };
+  const tooLong = { ...base, category: 'season', title: '春から夏の献立', intent: '春 夏 献立', angle: '季節の献立の一般論。', seasonFrom: '03-01', seasonTo: '08-31' };
+  const { accepted, rejected } = screenCandidates([hina, hanamiNoWin, hanamiOther, plain, oneSide, noDate, tooLong], { facts, existingPosts, autoTopics: [], now: NOW });
+  assert.deepEqual(accepted.map((t) => t.title), [hina.title, hanamiNoWin.title, hanamiOther.title, plain.title], JSON.stringify(rejected));
+  const season = (title) => accepted.find((t) => t.title === title).season;
+  assert.deepEqual(season(hina.title), { from: '02-15', to: '03-03' }, 'Claude が出した期間');
+  assert.deepEqual(season(hanamiNoWin.title), { from: '03-10', to: '04-15' }, '花見の語 → 決まった期間（Claude が空でも）');
+  assert.deepEqual(season(hanamiOther.title), { from: '03-10', to: '04-15' }, '花見の語 → 決まった期間（Claude の期間より先）');
+  assert.equal(season(plain.title), undefined, '季節に結びつかない題材には付けない');
+  assert.ok(accepted.every((t) => !('seasonFrom' in t) && !('seasonTo' in t)));
+  assert.deepEqual(rejected.map((x) => x.title), [oneSide.title, noDate.title, tooLong.title]);
+  assert.ok(rejected.every((x) => x.reasons.some((r) => /季節の期間/.test(r))), JSON.stringify(rejected));
+  // 保存した題材：期間の外の日は選ばない
+  const hinaTopic = accepted.find((t) => t.title === hina.title);
+  assert.ok(!inSeason(hinaTopic, DATE) && inSeason(hinaTopic, '2031-03-01'));
+  // 前に足した題材（期間の項目が無い）は、見直しでも形の誤りにしない
+  assert.deepEqual(candidateSeason({ title: '前の題材', intent: '前の 題材' }), { window: null });
+  assert.ok(candidateSeason({ season: { from: '13-01', to: '01-05' } }).error);
+});
+
+await test('出力が上限（max_tokens）で止まったら、途中の答えは使わず、候補を半分にして同じ回で1度だけ頼み直す（max_tokens は 64000・考える量 medium）', async () => {
+  // 1回目は上限で止まる → 候補を半分にして頼み直す → 頼み直しの答えだけ保存
+  const { store, ops } = topicsSetup();
+  const cut = { category: 'unagi', title: '途中で切れた答えの題材', intent: '途中 切れた 答え', searchIntent: '途中で切れた答えの試験です', angle: '途中で切れた答えの中の候補。保存しない。', factsUsed: ['F1'] };
+  const client = fakeClient({ topics: (params, n) => (n === 1 ? [cut, ...GOOD_TOPICS] : GOOD_TOPICS), topicsStop: (n) => (n === 1 ? 'max_tokens' : 'end_turn') });
+  const r = await replenishTopics({ ops, client, facts, existing: await store.listExisting(), now: NOW, log: quiet });
+  assert.equal(r.status, 'added', r.reason);
+  assert.equal(r.calls, 2);
+  assert.equal(client.topicCalls, 2);
+  const asked = client.calls.map((c) => /新しい題材を (\d+) 個/.exec(c.params.messages[0].content)?.[1]);
+  assert.deepEqual(asked, ['20', '10'], '頼み直しは半分の数');
+  assert.ok(client.calls.every((c) => c.params.max_tokens === 64000 && c.params.output_config.effort === 'medium' && c.streamed));
+  const saved = JSON.parse(ops.files.get(AUTO_TOPICS_PATH).body);
+  assert.ok(!saved.topics.some((t) => t.title === cut.title), '途中で切れた答えは保存しない');
+  assert.deepEqual(saved.topics.map((t) => t.title), GOOD_TOPICS.map((t) => t.title));
+  assert.match(r.errors.join(' / '), /max_tokens/);
+  assert.match(r.errors.join(' / '), /半分/);
+  assert.deepEqual(r.usage, { input_tokens: 18000, output_tokens: 64000 + 3000 }, '止まった呼び出しの分も数える');
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH));
+  // 頼み直しても上限で止まる → それ以上は頼まない（1度だけ）・何も保存しない・failed
+  const two = topicsSetup();
+  const client2 = fakeClient({ topics: () => GOOD_TOPICS, topicsStop: () => 'max_tokens' });
+  const r2 = await replenishTopics({ ops: two.ops, client: client2, facts, existing: await two.store.listExisting(), now: NOW, log: quiet });
+  assert.equal(r2.status, 'failed');
+  assert.equal(client2.topicCalls, 2);
+  assert.ok(!two.ops.files.has(AUTO_TOPICS_PATH));
+  assert.ok(!two.ops.files.has(TOPICS_LOCK_PATH));
+  assert.equal(parseRunPath(await recordTopicsRun(two.ops, r2, { now: NOW })).status, 'failed');
+  // 記事の回の「1回だけ足す」（maxCalls 1）でも、上限で止まったら1度だけ頼み直す
+  const three = topicsSetup();
+  const client3 = fakeClient({ topics: () => GOOD_TOPICS, topicsStop: (n) => (n === 1 ? 'max_tokens' : 'end_turn') });
+  const r3 = await replenishTopics({ ops: three.ops, client: client3, facts, existing: await three.store.listExisting(), now: NOW, force: true, maxCalls: 1, log: quiet });
+  assert.equal(r3.status, 'added', r3.reason);
+  assert.equal(r3.calls, 2);
+  // ほかの止まり方（refusal など）は頼み直さない
+  const four = topicsSetup();
+  const client4 = fakeClient({ topics: () => GOOD_TOPICS, topicsStop: () => 'refusal' });
+  const r4 = await replenishTopics({ ops: four.ops, client: client4, facts, existing: await four.store.listExisting(), now: NOW, force: true, maxCalls: 1, log: quiet });
+  assert.equal(r4.status, 'failed');
+  assert.equal(client4.topicCalls, 1);
 });
 
 await test('題材の鍵：実行中（15分以内）なら skipped・人の鍵は消さない／古い鍵は引き継いで足す', async () => {

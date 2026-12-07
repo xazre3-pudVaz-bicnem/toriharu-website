@@ -7,15 +7,17 @@
  *
  * いつ足すか
  *   - 毎朝 6:20（日本時間）の Vercel Cron：GET /api/cron/daily-post?slot=topics
- *     まだ書いていない題材が TOPICS_MIN_UNUSED（30本）未満のときだけ Claude を呼ぶ（最大 MAX_TOPIC_CALLS＝2回）。
- *     30本以上なら Claude を呼ばずに skipped を記録する
- *   - 記事を書く回（9:20・予備 14:20）で、まだ書いていない題材が1つも無いとき：その場で1回だけ足してから選ぶ
+ *     まだ書いていない題材（今日選べるもの。季節の期間の外の題材は数えない）が TOPICS_MIN_UNUSED（30本）未満のときだけ Claude を呼ぶ
+ *     （最大 MAX_TOPIC_CALLS＝2回。出力が上限で止まったときの頼み直しを入れて最大3回）。30本以上なら Claude を呼ばずに skipped を記録する
+ *   - 記事を書く回（9:20・予備 14:20）で、今日選べる題材が1つも無いとき：その場で1回だけ足してから選ぶ（頼み直しを入れて最大2回）
  *
  * 足し方
- *   1. 書き手と同じクライアント（createClient）で、題材の生成だけのモデル TOPICS_MODEL（既定 claude-haiku-5-5・考える量 high・
+ *   1. 書き手と同じクライアント（createClient）で、題材の生成だけのモデル TOPICS_MODEL（既定 claude-haiku-5-5・考える量 medium・
  *      ストリーミング・max_tokens 64000。topicSettings）に、12〜20 個の候補を JSON で出させる（記事を書くのは MODEL＝claude-haiku-4-5 のまま）
  *      （構造化出力。渡すもの：店の事実の一覧＝data/verified-facts.json、書いてはいけないこと、これまでの題材（用意した題材＋足した題材）、
- *      公開した記事の題名・slug・検索語、最近検査に落ちた題材、サイトのページが受け持つ検索語、弾く表現、今日の日付と季節）
+ *      公開した記事の題名・slug・検索語、最近検査に落ちた題材、サイトのページが受け持つ検索語、弾く表現、今日の日付と季節）。
+ *      季節の行事の題材には、記事にしてよい期間（seasonFrom・seasonTo＝MM-DD）も出させる（期間の外の日には選ばない。generate-blog-post.mjs の inSeason）。
+ *      出力が上限（max_tokens）で止まったら、途中までの答えは使わず（保存しない）、候補を半分にして同じ回のうちに1度だけ頼み直す
  *   2. 機械で確かめて、通らない候補は捨てる（理由は実行の記録に残す）：形・カテゴリ・id（slug と同じ）が未使用・検索語が既存と重ならない・
  *      ページが受け持つ検索語でない・弾く表現（BANNED と TOPIC_BANNED）・数字や日付・factsUsed が事実の一覧にある・
  *      題名が既存の題名（記事・用意した題材・足した題材・同じ回の候補）とバイグラムの Dice 係数で TITLE_DICE_MAX 未満
@@ -37,22 +39,41 @@ import {
   runPath,
   updateJsonState,
 } from './blog-blob.mjs';
-import { BANNED, acceptsEffort, countUnusedTopics, similarity, slugify, todayJst, topicId, writerSettings } from './generate-blog-post.mjs';
+import {
+  BANNED,
+  SEASON_WINDOWS,
+  SEASON_WINDOW_MAX_DAYS,
+  acceptsEffort,
+  countUnusedTopics,
+  inSeason,
+  isSeasonWindow,
+  seasonWindowOf,
+  similarity,
+  slugify,
+  todayJst,
+  topicId,
+  writerSettings,
+} from './generate-blog-post.mjs';
 import { categoryLinks, topics } from './topics.mjs';
 
 /**
  * 題材を出させるモデル（記事を書くモデルとは別。記事は scripts/generate-blog-post.mjs の MODEL＝claude-haiku-4-5 のまま）。
  * 2026-12-07 夜：Haiku 4.5 の題材案は既存の記事の言い換えが多く（3回で104候補 → 通った23のうち20が言い換え）、
- * このままでは題材が尽きるため、題材の生成だけ Haiku 5.5（考える量 high）にした（依頼者の「Haiku のまま」の範囲）。
+ * このままでは題材が尽きるため、題材の生成だけ Haiku 5.5 にした（依頼者の「Haiku のまま」の範囲）。
+ * 考える量は medium：high の最初の本番の実行（19候補）で出力が 63,649／64,000 トークンと上限すれすれだった（考える分も出力に数える）。
+ * ほかのサイト（SOLAR SHIFT）では medium にして、質を落とさずに同じ問題が止まった。
  * 確かめ（checkTopicCandidate）はモデルにかかわらず同じ。環境変数 ANTHROPIC_TOPICS_MODEL で替えられる
  */
 export const TOPICS_MODEL = process.env.ANTHROPIC_TOPICS_MODEL?.trim() || 'claude-haiku-5-5';
-const TOPICS_EFFORT = 'high';
-/** 考える量を受け付けるモデルの max_tokens。考える分も出力に数える（ほかのサイトで 32000 だと考える分で尽きた）。使った分だけの課金 */
+const TOPICS_EFFORT = 'medium';
+/**
+ * 考える量を受け付けるモデルの max_tokens。考える分も出力に数える（ほかのサイトで 32000 だと考える分で尽きた）。使った分だけの課金。
+ * 上げずに 64000 のまま：それでも上限で止まったら、途中までの答えは使わず、候補を半分にして1度だけ頼み直す（replenishTopics）
+ */
 const TOPICS_MAX_TOKENS_EFFORT = 64000;
 
 /**
- * 題材を出させる呼び出しの設定。考える量を受け付けるモデル（Haiku 5.5 など）：max_tokens 64000・effort high（temperature は送らない）。
+ * 題材を出させる呼び出しの設定。考える量を受け付けるモデル（Haiku 5.5 など）：max_tokens 64000・effort medium（temperature は送らない）。
  * それ以外（Haiku 4.5 など）：書き手と同じ（writerSettings：max_tokens 16000・temperature 0.85）。どちらもストリーミングで呼ぶ
  */
 export function topicSettings(model) {
@@ -297,8 +318,11 @@ export const topicCandidatesSchema = {
           searchIntent: { type: 'string' },
           angle: { type: 'string' },
           factsUsed: { type: 'array', items: { type: 'string' } },
+          // 季節の行事の題材だけ、記事にしてよい期間（MM-DD）。季節に結びつかない題材は両方とも空文字
+          seasonFrom: { type: 'string' },
+          seasonTo: { type: 'string' },
         },
-        required: ['category', 'title', 'intent', 'searchIntent', 'angle', 'factsUsed'],
+        required: ['category', 'title', 'intent', 'searchIntent', 'angle', 'factsUsed', 'seasonFrom', 'seasonTo'],
         additionalProperties: false,
       },
     },
@@ -380,11 +404,32 @@ ${[...BANNED, ...TOPIC_BANNED].map((b) => `- ${b.msg}`).filter((v, i, a) => a.in
 - searchIntent: その検索をする人が知りたいことを1文で（20〜80文字）
 - angle: 書き手への切り口の指示（40〜160文字）。何を説明するか。断定を避けるところ・書いてはいけないことがあれば「〜は書かない」と添える
 - factsUsed: その記事で使う店の事実の番号（例：["F7", "F9"]）。1〜4個。上の一覧にある番号だけ
+- seasonFrom・seasonTo: 季節の行事や時期に結びつく題材だけ、記事にしてよい期間を「MM-DD」で入れる（その時期の少し前から当日まで。${SEASON_WINDOW_MAX_DAYS}日以内）。
+  期間の外の日には、その題材は選ばれない（次の季節にまた選ばれる）。決まっている期間：${SEASON_WINDOWS.map((s) => `${s.name} ${s.from}〜${s.to}`).join('／')}。
+  季節に結びつかない題材は、両方とも空文字 ""
 
 JSON の topics に ${want} 個を入れて返してください。`;
 }
 
 /* ───────────── 機械の確かめ ───────────── */
+
+/**
+ * 候補・題材の季節の期間（Claude が出した seasonFrom・seasonTo。保存した題材は season）。
+ * { window: { from, to } | null }（null は季節に結びつかない題材）か、形が違えば { error }。
+ * 期間の無い題材（前に足した題材・試験の候補など）は null（期間を求めない。決まった季節の語は読み込むときに seasonWindowOf が当てる）
+ */
+export function candidateSeason(c) {
+  if (c?.season !== undefined && c?.season !== null) {
+    return isSeasonWindow(c.season) ? { window: { from: c.season.from, to: c.season.to } } : { error: '季節の期間（season）の形が違います' };
+  }
+  const from = typeof c?.seasonFrom === 'string' ? c.seasonFrom.trim() : '';
+  const to = typeof c?.seasonTo === 'string' ? c.seasonTo.trim() : '';
+  if (!from && !to) return { window: null };
+  if (!isSeasonWindow({ from, to })) {
+    return { error: `季節の期間は seasonFrom・seasonTo の両方に MM-DD を入れ、${SEASON_WINDOW_MAX_DAYS}日以内にしてください（「${from}」〜「${to}」）` };
+  }
+  return { window: { from, to } };
+}
 
 /**
  * 候補を1つ確かめる。問題の一覧を返す（空なら通る）。
@@ -407,6 +452,8 @@ export function checkTopicCandidate(c, ctx) {
   const words = intentWords(intent);
   if (words.size < 2 || words.size > 5 || intent.length > 40) errors.push('intent は2〜5語・40文字以内にしてください');
   if (!Array.isArray(c.factsUsed) || c.factsUsed.length === 0 || c.factsUsed.length > 6) errors.push('factsUsed は1〜6個にしてください');
+  const season = candidateSeason(c);
+  if (season.error) errors.push(season.error);
   if (errors.length > 0) return errors;
 
   // id（記事の slug と同じ）：英小文字・数字・ハイフンで、まだ使っていないこと
@@ -492,14 +539,19 @@ export function screenCandidates(candidates, { facts, existingPosts, autoTopics,
       rejected.push({ title: c?.title ?? null, intent: c?.intent ?? null, category: c?.category ?? null, reasons });
       continue;
     }
+    const title = c.title.trim();
+    const intent = c.intent.trim().replace(/[\s　]+/g, ' ');
+    // 季節の期間：決まった季節の語（SEASON_WINDOWS）があればその期間、無ければ Claude が出した期間。季節に結びつかなければ付けない
+    const season = seasonWindowOf({ title, intent, season: candidateSeason(c).window });
     const t = {
       id: slugify(c.intent.trim(), c.category),
       category: c.category,
-      title: c.title.trim(),
-      intent: c.intent.trim().replace(/[\s　]+/g, ' '),
+      title,
+      intent,
       searchIntent: c.searchIntent.trim(),
       angle: c.angle.trim(),
       factsUsed: c.factsUsed.map((f) => String(f).trim()),
+      ...(season ? { season } : {}),
       source: 'auto',
       createdAt,
     };
@@ -561,9 +613,11 @@ async function askCandidates(client, { model, facts, want, signal, ...ctx }) {
     )
     .finalMessage();
   const usage = { input_tokens: res.usage?.input_tokens ?? 0, output_tokens: res.usage?.output_tokens ?? 0 };
+  // 最後まで出なかった答え（max_tokens・refusal など）は読まない・使わない（途中で切れた JSON の一部を保存しない）
   if (res.stop_reason !== 'end_turn') {
     const err = new Error(`題材の候補が最後まで出ませんでした（${res.stop_reason}）`);
     err.usage = usage;
+    err.stopReason = res.stop_reason;
     throw err;
   }
   const text = res.content
@@ -665,11 +719,12 @@ export async function replenishTopics({
     // （同じ id・同じ検索語は保存のときに足さないので、retired と重なる候補は確かめの段階で落とす）
     const autoMarked = autoAll.filter((t) => t && typeof t === 'object').map(markRetired);
     const autoTopics = autoMarked.filter((t) => !t.retired);
-    unusedBefore = countUnusedTopics(existing, autoTopics, failures);
+    // 数えるのは、今日選べる題材（季節の期間の外の題材は数えない。季節が来れば、また数える）
+    unusedBefore = countUnusedTopics(existing, autoTopics, failures, date);
     if (!force && unusedBefore >= minUnused) {
       return done({
         status: 'skipped',
-        reason: `まだ書いていない題材が ${unusedBefore} 本あります（${minUnused} 本以上）。Claude は呼びません。`,
+        reason: `まだ書いていない題材（今日選べるもの）が ${unusedBefore} 本あります（${minUnused} 本以上）。Claude は呼びません。`,
         calls,
         unusedBefore,
         unusedAfter: unusedBefore,
@@ -678,15 +733,21 @@ export async function replenishTopics({
     if (!client) return done({ status: 'failed', reason: 'ANTHROPIC_API_KEY が設定されていません。', calls, unusedBefore });
 
     const staticTopics = topics;
-    while (calls < maxCalls) {
-      const unusedNow = unusedBefore + added.length;
-      if (calls > 0 && unusedNow >= minUnused) break;
-      // 考える量 high の呼び出しは数分かかることがあるので、残りが4分を切ったら次の呼び出しを始めない（途中で打ち切ると、出た分だけ課金される）
+    // 出力が上限（max_tokens）で止まったとき：途中までの答えは使わず（保存もしない）、候補の数を半分にして、同じ回のうちに1度だけ頼み直す。
+    // 頼み直しは、maxCalls を使い切っていてもできる（記事を書く回の「1回だけ足す」でも頼み直せる。合わせて最大 maxCalls＋1 回）。
+    // 考える分も出力に数えるので、候補が少ないほど出力は短い
+    let retryWant = null;
+    let retriedAfterMaxTokens = false;
+    while (calls < maxCalls || retryWant !== null) {
+      const unusedNow = unusedBefore + added.filter((t) => inSeason(t, date)).length;
+      if (calls > 0 && retryWant === null && unusedNow >= minUnused) break;
+      // 考える量のあるモデルの呼び出しは数分かかることがあるので、残りが4分を切ったら次の呼び出しを始めない（途中で打ち切ると、出た分だけ課金される）
       if (Date.now() + 240_000 > deadline) {
         errors.push('時間が足りないため、Claude をもう一度は呼びませんでした');
         break;
       }
-      const want = Math.max(CANDIDATES_MIN, Math.min(CANDIDATES_MAX, minUnused - unusedNow + 4));
+      const want = retryWant ?? Math.max(CANDIDATES_MIN, Math.min(CANDIDATES_MAX, minUnused - unusedNow + 4));
+      retryWant = null;
       calls += 1;
       try {
         const r = await askCandidates(client, {
@@ -716,6 +777,13 @@ export async function replenishTopics({
         const msg = e instanceof Error ? e.message : String(e);
         errors.push(msg);
         log.warn(`題材の候補を出せませんでした（${calls} 回目）: ${msg}`);
+        if (e?.stopReason === 'max_tokens' && !retriedAfterMaxTokens) {
+          retriedAfterMaxTokens = true;
+          retryWant = Math.max(1, Math.floor(want / 2));
+          const note = `出力が上限（max_tokens）で止まったため、途中までの答えは使わず、候補を ${retryWant} 個（半分）にして頼み直します`;
+          errors.push(note);
+          log.warn(note);
+        }
       }
     }
 
@@ -740,10 +808,10 @@ export async function replenishTopics({
       const intents = new Set(list.map((t) => t.intent));
       return { ...(cur && typeof cur === 'object' ? cur : {}), version: 1, topics: [...list, ...added.filter((t) => !ids.has(t.id) && !intents.has(t.intent))] };
     });
-    unusedAfter = countUnusedTopics(existing, [...autoTopics, ...added], failures);
+    unusedAfter = countUnusedTopics(existing, [...autoTopics, ...added], failures, date);
     return done({
       status: 'added',
-      reason: `題材を ${added.length} 個足しました（まだ書いていない題材 ${unusedBefore} → ${unusedAfter} 本）。`,
+      reason: `題材を ${added.length} 個足しました（まだ書いていない題材のうち今日選べるもの ${unusedBefore} → ${unusedAfter} 本）。`,
       calls,
       unusedBefore,
       unusedAfter,
