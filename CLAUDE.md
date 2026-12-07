@@ -115,7 +115,7 @@
 - 検査と事実確認に通った記事だけを、そのまま公開する（下書きにしない。もとの Actions と同じ）。通らなければ何も公開しない。**検査を緩めて公開を増やさない**
 - GitHub Actions の方式（`.github/workflows/daily-blog.yml`）は schedule を外した（入力 legacy=yes のときだけ動く）。**2つの方式を同時に動かさない**
 - 記録：Vercel Blob の `blog/runs/<日付>/…json`（ダッシュボード → Storage → toriharu-website-blog → Browse）。手で動かす：`vercel crons run /api/cron/daily-post`。止める：`vercel.json` の crons を消して本番に公開
-- `ANTHROPIC_API_KEY`・`CRON_SECRET`・`BLOB_READ_WRITE_TOKEN` は Vercel の環境変数。値はチャットに貼らない
+- `ANTHROPIC_API_KEY`・`CRON_SECRET`・`BLOB_READ_WRITE_TOKEN` は Vercel の環境変数。値はチャットに貼らない。**2026-12-07 の時点で ANTHROPIC_API_KEY は中身が空**（プロジェクトを作ったときのまま）→ 鍵を入れて本番をデプロイし直すまで、毎日の実行は失敗の記録だけ残して止まる（Claude は呼ばない）
 - 本番への公開は、GitHub → Vercel の自動の公開が止まっているあいだは `vercel deploy --prod`（Git のコミットだけを取り出したフォルダから。.env などを送らない）
 - 試験：`npm run blog:test`（偽の Claude・メモリーの Blob。お金を使わない）。詳しくは README.md の「ブログの自動投稿」
 

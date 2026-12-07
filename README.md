@@ -27,8 +27,8 @@ npm run lint         # ESLint
 | 変数 | 用途 |
 | --- | --- |
 | `NEXT_PUBLIC_SITE_URL` | 省略可。本番の絶対URL。**Vercel の本番デプロイでは、未設定でもプロジェクトの本番ドメイン（現在は `https://www.toriharu-wakayama.com`）が自動で使われます。**それ以外（手元・プレビュー）で未設定の場合は、canonical・OG・sitemap を出力せず、robots.txt が全面 Disallow になります。プレビューURLが誤ってインデックスされるのを防ぐための仕組みです。 |
-| `ANTHROPIC_API_KEY` | ブログ自動生成用。Vercel の環境変数（Production・Sensitive）に設定済み（ソースには書かない） |
-| `ANTHROPIC_MODEL` | 省略可。既定は `claude-haiku-4-5`（Vercel の環境変数に設定済み） |
+| `ANTHROPIC_API_KEY` | ブログ自動生成用。Vercel の環境変数（Production・Sensitive）。**2026-12-07 の時点では中身が空**（下の「ブログの自動投稿」の「準備」）。ソースには書かない |
+| `ANTHROPIC_MODEL` | 省略可。既定は `claude-haiku-4-5`（2026-12-07 の本番の実行でも既定が使われた） |
 | `CRON_SECRET` | 自動投稿の Cron の合言葉。Vercel の環境変数（Production・Sensitive）。Vercel Cron が自動で送る |
 | `BLOB_READ_WRITE_TOKEN` | 自動投稿の記事の置き場所（Vercel Blob）。ストアをプロジェクトにつなぐと Vercel が入れる。手元に無ければ `content/blog` の記事だけを出す |
 
@@ -207,10 +207,17 @@ vercel crons run /api/cron/daily-post
   （Blob の記事は `content/blog` からは見えないので、同じ日に2本になりうる）
 - Blob の記事を Git に移すときは、`content/blog/YYYY-MM-DD-スラッグ.md` としてそのまま置けます（同じ形）
 
-### 準備（済み）
+### 準備（2026-12-07 の時点で、Claude の鍵だけ足りない）
 
-Vercel のプロジェクトの環境変数（Production）に `ANTHROPIC_API_KEY`・`ANTHROPIC_MODEL`・`CRON_SECRET`・
-`BLOB_READ_WRITE_TOKEN` があります。値はチャットやソースに書かないでください。
+Vercel のプロジェクトの環境変数（Production）に `CRON_SECRET`・`BLOB_READ_WRITE_TOKEN` があります。
+**`ANTHROPIC_API_KEY` は名前だけあって中身が空です**（2026-08-25 にプロジェクトを作ったとき、
+`NEXT_PUBLIC_SITE_URL`・`ANTHROPIC_MODEL` と同じ時刻に作られ、そのまま。2026-12-07 の本番の実行で
+「ANTHROPIC_API_KEY が設定されていません」と確かめた）。鍵が入るまで、毎日の実行は失敗の記録だけ残して止まります
+（Claude は呼ばないので、お金はかかりません）。
+
+直し方：プロジェクトの空の `ANTHROPIC_API_KEY` を消してチームの共有の鍵をつなぐか、正しい鍵を入れる →
+**本番をデプロイし直す**（環境変数は、デプロイし直すまで関数に届きません）→ `vercel crons run /api/cron/daily-post` で
+1本公開されるのを確かめる。値はチャットやソースに書かないでください。
 
 ### 試験・手元で内容だけ確認する
 
