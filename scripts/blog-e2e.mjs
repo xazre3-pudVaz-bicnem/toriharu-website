@@ -608,6 +608,10 @@ const BAD_TOPICS = [
   { want: /推測させる/, c: { category: 'shokunin', title: '竹皮で包むわけ', intent: '竹皮 包む 意味', searchIntent: '蒲焼を竹皮で包む意味を知りたい人', angle: '蒲焼を竹皮に載せることが、持ち帰りのためのどんな工夫かを描く。', factsUsed: ['F12'] } },
   // /access の受け持ち（場所）・/seasonal の受け持ち（土用の丑の日の予約）
   { want: /\/access の受け持ち/, c: { category: 'wakayama', title: '南大工町への行き方の目印', intent: '南大工町 場所 目印', searchIntent: '南大工町がどこにあるか知りたい人', angle: '和歌山城の西、市堀川沿いの一帯の一般的な紹介。所要時間は書かない。', factsUsed: ['F42'] } },
+  // ここから 2026-12-07 の3回目の本番の実行で通ってしまった種類（贈る＝贈り物、焼き鶏＝チキン、温かいまま）
+  { want: /既存の「父の日 うなぎ 贈り物」/, c: { category: 'season', title: '父の日のギフトに鰻', intent: '父の日 うなぎ 贈る', searchIntent: '父の日に鰻を贈りたい人', angle: '贈答としての鰻の一般的な話。全国発送に対応していることは事実の範囲で。', factsUsed: ['F18'] } },
+  { want: /既存の「クリスマスチキン 炭火 和歌山」|既存の「クリスマス チキン 予約」/, c: { category: 'season', title: 'クリスマスの食卓と鶏', intent: 'クリスマス 焼き鶏 由来', searchIntent: 'クリスマスに鶏を食べる習慣を知りたい人', angle: 'クリスマスに鶏を食べる習慣の一般的な説明。日付は書かない。', factsUsed: ['F43'] } },
+  { want: /持ち帰りの間の温かさ/, c: { category: 'season', title: '冬の夕方の買い物', intent: '冬 夕方 買い物', searchIntent: '冬に温かい食べ物を買って帰りたい人', angle: '冬の買い物の一般的な話。鰻と焼き鳥が温かいままで持ち帰れることを示す。', factsUsed: ['F2'] } },
   { want: /\/seasonal の受け持ち/, c: { category: 'season', title: '丑の日の鰻を頼む', intent: '土用の丑の日 予約 早め', searchIntent: '土用の丑の日の鰻をいつ頼めばよいか知りたい人', angle: '注文が重なる時期は早めの連絡をお願いしていることを、事実の範囲で。具体的な日付は書かない。', factsUsed: ['F14'] } },
 ];
 
@@ -789,11 +793,13 @@ await test('検索語の重なり：同じ意味の語をそろえ、主題の�
   distinct('うなぎ 温め方 家', '焼き鳥 持ち帰り 温め方');
   distinct('お花見 うなぎ 焼き鳥', '年末年始 うなぎ 焼き鳥');
   distinct('敬老の日 うなぎ 贈り物', '父の日 うなぎ 贈り物');
-  // 用意した題材（人が別々の題材として選んだもの）の組で、重なりになるのは3組だけ（2026-12-07 に測った）
+  dup('父の日 うなぎ 贈る', '父の日 うなぎ 贈り物');
+  dup('クリスマス 焼き鶏 由来', 'クリスマス チキン 予約');
+  // 用意した題材（人が別々の題材として選んだもの）の1,128組で、重なりになるのは4組だけ（2026-12-07 に測った）
   const curated = [...new Set(topics.map((t) => t.intent))];
   let hits = 0;
   for (let i = 0; i < curated.length; i += 1) for (let j = i + 1; j < curated.length; j += 1) if (intentsOverlap(curated[i], curated[j])) hits += 1;
-  assert.ok(hits <= 3, `用意した題材の組の重なり ${hits}`);
+  assert.ok(hits <= 4, `用意した題材の組の重なり ${hits}`);
 });
 
 await test('題材の生成の失敗：failed の記録・何も保存しない・鍵は消える／記事の回は no-topic で失敗（記事なし）', async () => {
