@@ -44,7 +44,7 @@ export function readFacts() {
   return JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'verified-facts.json'), 'utf8'));
 }
 
-/** 書くモデル（題材を足す scripts/blog-topics.mjs も同じモデル・同じ設定で呼ぶ） */
+/** 書くモデル（題材を足す scripts/blog-topics.mjs は、2026-12-07 夜から別のモデル TOPICS_MODEL＝claude-haiku-5-5 で呼ぶ） */
 export const MODEL = process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-4-5';
 const DRY_RUN = process.env.DRY_RUN === '1';
 
@@ -65,7 +65,7 @@ export const acceptsEffort = (model) => /^claude-(haiku-[5-9]|sonnet-(4-[6-9]|[5
 const WRITE_EFFORT = 'high';
 
 /**
- * 書く呼び出しの設定（max_tokens・temperature・考える量）。題材を足す呼び出し（scripts/blog-topics.mjs）も同じものを使う。
+ * 書く呼び出しの設定（max_tokens・temperature・考える量）。題材を足す呼び出し（scripts/blog-topics.mjs）は、題材のモデルが考える量を受け付けないときだけ同じものを使う。
  * 新しいモデルは考える分も出力に数えるので余裕を持たせる（使った分だけの課金）。考える量を high にするモデルでは 32000（2026-12-07）
  */
 export function writerSettings(model, attempt = 0) {
@@ -615,7 +615,7 @@ async function generate(client, topic, existing, attempt, previous, { model, fac
   const res = await client.messages.create(
     {
       model,
-      // max_tokens・temperature・考える量（writerSettings。題材を足す呼び出しと同じ）
+      // max_tokens・temperature・考える量（writerSettings）
       ...writerSettings(model, attempt),
       system: buildSystemPrompt(facts),
       messages,

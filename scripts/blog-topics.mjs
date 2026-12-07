@@ -12,7 +12,8 @@
  *   - 記事を書く回（9:20・予備 14:20）で、まだ書いていない題材が1つも無いとき：その場で1回だけ足してから選ぶ
  *
  * 足し方
- *   1. 書き手と同じクライアント・モデル・設定（createClient・MODEL・writerSettings）で、12〜20 個の候補を JSON で出させる
+ *   1. 書き手と同じクライアント（createClient）で、題材の生成だけのモデル TOPICS_MODEL（既定 claude-haiku-5-5・考える量 high・
+ *      ストリーミング・max_tokens 64000。topicSettings）に、12〜20 個の候補を JSON で出させる（記事を書くのは MODEL＝claude-haiku-4-5 のまま）
  *      （構造化出力。渡すもの：店の事実の一覧＝data/verified-facts.json、書いてはいけないこと、これまでの題材（用意した題材＋足した題材）、
  *      公開した記事の題名・slug・検索語、最近検査に落ちた題材、サイトのページが受け持つ検索語、弾く表現、今日の日付と季節）
  *   2. 機械で確かめて、通らない候補は捨てる（理由は実行の記録に残す）：形・カテゴリ・id（slug と同じ）が未使用・検索語が既存と重ならない・
@@ -36,8 +37,28 @@ import {
   runPath,
   updateJsonState,
 } from './blog-blob.mjs';
-import { BANNED, MODEL, countUnusedTopics, similarity, slugify, todayJst, topicId, writerSettings } from './generate-blog-post.mjs';
+import { BANNED, acceptsEffort, countUnusedTopics, similarity, slugify, todayJst, topicId, writerSettings } from './generate-blog-post.mjs';
 import { categoryLinks, topics } from './topics.mjs';
+
+/**
+ * 題材を出させるモデル（記事を書くモデルとは別。記事は scripts/generate-blog-post.mjs の MODEL＝claude-haiku-4-5 のまま）。
+ * 2026-12-07 夜：Haiku 4.5 の題材案は既存の記事の言い換えが多く（3回で104候補 → 通った23のうち20が言い換え）、
+ * このままでは題材が尽きるため、題材の生成だけ Haiku 5.5（考える量 high）にした（依頼者の「Haiku のまま」の範囲）。
+ * 確かめ（checkTopicCandidate）はモデルにかかわらず同じ。環境変数 ANTHROPIC_TOPICS_MODEL で替えられる
+ */
+export const TOPICS_MODEL = process.env.ANTHROPIC_TOPICS_MODEL?.trim() || 'claude-haiku-5-5';
+const TOPICS_EFFORT = 'high';
+/** 考える量を受け付けるモデルの max_tokens。考える分も出力に数える（ほかのサイトで 32000 だと考える分で尽きた）。使った分だけの課金 */
+const TOPICS_MAX_TOKENS_EFFORT = 64000;
+
+/**
+ * 題材を出させる呼び出しの設定。考える量を受け付けるモデル（Haiku 5.5 など）：max_tokens 64000・effort high（temperature は送らない）。
+ * それ以外（Haiku 4.5 など）：書き手と同じ（writerSettings：max_tokens 16000・temperature 0.85）。どちらもストリーミングで呼ぶ
+ */
+export function topicSettings(model) {
+  if (acceptsEffort(model)) return { max_tokens: TOPICS_MAX_TOKENS_EFFORT, output_config: { effort: TOPICS_EFFORT } };
+  return writerSettings(model, 0);
+}
 
 /** まだ書いていない題材がこの数を切ったら足す（毎朝の slot=topics） */
 export const TOPICS_MIN_UNUSED = 30;
@@ -523,18 +544,22 @@ export function rescreenAutoTopics(autoTopics, { facts, existingPosts }) {
 /* ───────────── Claude に候補を出させる ───────────── */
 
 async function askCandidates(client, { model, facts, want, signal, ...ctx }) {
-  const settings = writerSettings(model, 0);
-  const res = await client.messages.create(
-    {
-      model,
-      // 書き手と同じ max_tokens・temperature・考える量（writerSettings）。形は構造化出力で決める
-      ...settings,
-      output_config: { ...(settings.output_config ?? {}), format: { type: 'json_schema', schema: topicCandidatesSchema } },
-      system: buildTopicsSystemPrompt(facts),
-      messages: [{ role: 'user', content: buildTopicsUserPrompt({ ...ctx, want }) }],
-    },
-    { signal },
-  );
+  const settings = topicSettings(model);
+  // ストリーミングで呼び、最後のメッセージだけを使う（max_tokens 64000 の呼び出しは、ストリーミングでないと SDK に止められる。
+  // 考える分のブロック（thinking）は先頭に来ることがあるので、text のブロックだけを読む）
+  const res = await client.messages
+    .stream(
+      {
+        model,
+        // max_tokens・考える量（topicSettings）。形は構造化出力で決める
+        ...settings,
+        output_config: { ...(settings.output_config ?? {}), format: { type: 'json_schema', schema: topicCandidatesSchema } },
+        system: buildTopicsSystemPrompt(facts),
+        messages: [{ role: 'user', content: buildTopicsUserPrompt({ ...ctx, want }) }],
+      },
+      { signal },
+    )
+    .finalMessage();
   const usage = { input_tokens: res.usage?.input_tokens ?? 0, output_tokens: res.usage?.output_tokens ?? 0 };
   if (res.stop_reason !== 'end_turn') {
     const err = new Error(`題材の候補が最後まで出ませんでした（${res.stop_reason}）`);
@@ -589,7 +614,7 @@ export async function replenishTopics({
   client,
   facts,
   existing,
-  model = MODEL,
+  model = TOPICS_MODEL,
   now = new Date(),
   trigger = 'cron',
   force = false,
@@ -656,7 +681,8 @@ export async function replenishTopics({
     while (calls < maxCalls) {
       const unusedNow = unusedBefore + added.length;
       if (calls > 0 && unusedNow >= minUnused) break;
-      if (Date.now() + 120_000 > deadline) {
+      // 考える量 high の呼び出しは数分かかることがあるので、残りが4分を切ったら次の呼び出しを始めない（途中で打ち切ると、出た分だけ課金される）
+      if (Date.now() + 240_000 > deadline) {
         errors.push('時間が足りないため、Claude をもう一度は呼びませんでした');
         break;
       }

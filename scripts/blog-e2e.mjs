@@ -34,12 +34,14 @@ import {
   CATEGORY_LABELS,
   TITLE_DICE_MAX,
   TOPICS_MIN_UNUSED,
+  TOPICS_MODEL,
   checkTopicCandidate,
   intentsOverlap,
   recordTopicsRun,
   replenishTopics,
   rescreenAutoTopics,
   screenCandidates,
+  topicSettings,
 } from './blog-topics.mjs';
 import {
   AUTO_TOPIC_MAX_FAILURES,
@@ -132,32 +134,39 @@ function fakeClient({ write, check = () => [], fail = false, topics: topicReply 
   const calls = [];
   let writes = 0;
   let topicCalls = 0;
+  async function create(params, opts, streamed) {
+    calls.push({ params, opts, streamed });
+    if (fail) throw new Error('API の試験用の失敗');
+    if (params.output_config?.format?.schema?.properties?.topics) {
+      topicCalls += 1;
+      if (topicsFail) throw new Error('題材の API の試験用の失敗');
+      return {
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 9000, output_tokens: 3000 },
+        // Haiku 5.5 などは、考える分のブロック（中身は空）が先頭に来る
+        content: [
+          { type: 'thinking', thinking: '', signature: 'test' },
+          { type: 'text', text: JSON.stringify({ topics: topicReply(params, topicCalls) }) },
+        ],
+      };
+    }
+    if (params.output_config?.format) {
+      return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ unsupported: check(params) }) }] };
+    }
+    writes += 1;
+    const prompt = params.messages[0].content;
+    const article = write ? write(prompt, writes, params) : articleFromPrompt(prompt);
+    return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(article) }] };
+  }
   return {
     calls,
     get topicCalls() {
       return topicCalls;
     },
     messages: {
-      async create(params, opts) {
-        calls.push({ params, opts });
-        if (fail) throw new Error('API の試験用の失敗');
-        if (params.output_config?.format?.schema?.properties?.topics) {
-          topicCalls += 1;
-          if (topicsFail) throw new Error('題材の API の試験用の失敗');
-          return {
-            stop_reason: 'end_turn',
-            usage: { input_tokens: 9000, output_tokens: 3000 },
-            content: [{ type: 'text', text: JSON.stringify({ topics: topicReply(params, topicCalls) }) }],
-          };
-        }
-        if (params.output_config?.format) {
-          return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ unsupported: check(params) }) }] };
-        }
-        writes += 1;
-        const prompt = params.messages[0].content;
-        const article = write ? write(prompt, writes, params) : articleFromPrompt(prompt);
-        return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(article) }] };
-      },
+      create: (params, opts) => create(params, opts, false),
+      // ストリーミング（題材を足す呼び出し）。SDK の MessageStream と同じく、finalMessage() で最後のメッセージを返す
+      stream: (params, opts) => ({ finalMessage: () => create(params, opts, true) }),
     },
   };
 }
@@ -667,14 +676,14 @@ await test(`題材が ${TOPICS_MIN_UNUSED} 本以上なら Claude を呼ばな�
   assert.equal(JSON.parse(ops.files.get(p).body).addedCount, 0);
 });
 
-await test('題材を足す：30本未満なら候補を出させ、確かめて保存（消さずに足す・2回まで・鍵は消える・書き手と同じ設定）', async () => {
+await test('題材を足す：30本未満なら候補を出させ、確かめて保存（消さずに足す・2回まで・鍵は消える・題材は Haiku 5.5・effort high・ストリーミング）', async () => {
   const { store, ops } = topicsSetup();
   const old = { id: 'shokunin-oldauto', category: 'shokunin', title: '前に足した題材の試験', intent: '前に 足した 題材', searchIntent: '前に足した題材を確かめたい人', angle: '試験の題材です。前に足した題材が消えないことを確かめる。', factsUsed: ['F1'], source: 'auto', createdAt: '2031-01-01T00:00:00.000Z' };
   await ops.create(AUTO_TOPICS_PATH, JSON.stringify({ version: 1, topics: [old] }), 'application/json');
   const client = fakeClient({ topics: () => [...GOOD_TOPICS, ...BAD_TOPICS.map((b) => b.c)] });
   const existing = await store.listExisting();
   assert.equal(countUnusedTopics(existing, [old]), 1);
-  const r = await replenishTopics({ ops, client, facts, existing, model: 'claude-haiku-4-5', now: NOW, log: quiet });
+  const r = await replenishTopics({ ops, client, facts, existing, now: NOW, log: quiet });
   assert.equal(r.status, 'added', r.reason);
   assert.equal(r.calls, 2, '1回目で30本に届かないので2回目も呼ぶ（2回まで）');
   assert.equal(client.topicCalls, 2);
@@ -689,12 +698,17 @@ await test('題材を足す：30本未満なら候補を出させ、確かめて
   assert.deepEqual(saved.topics[0], old, '前の題材は消さない（今の確かめに通るので retired も付かない）');
   assert.deepEqual(r.retired, []);
   assert.deepEqual(saved.topics.slice(1).map((t) => t.title), GOOD_TOPICS.map((t) => t.title));
-  // 書き手と同じモデル・設定（Haiku 4.5：max_tokens 16000・temperature 0.85）＋構造化出力
+  // 題材だけのモデル（Haiku 5.5：max_tokens 64000・effort high・temperature は送らない・ストリーミング）＋構造化出力
   const params = client.calls[0].params;
-  assert.equal(params.model, 'claude-haiku-4-5');
-  assert.equal(params.max_tokens, 16000);
-  assert.equal(params.temperature, 0.85);
+  assert.equal(TOPICS_MODEL, 'claude-haiku-5-5');
+  assert.equal(params.model, 'claude-haiku-5-5');
+  assert.equal(params.max_tokens, 64000);
+  assert.equal(params.output_config.effort, 'high');
+  assert.equal(params.temperature, undefined);
+  assert.ok(client.calls.every((c) => c.streamed), 'ストリーミングで呼ぶ');
   assert.ok(params.output_config.format.schema.properties.topics);
+  // 題材のモデルを Haiku 4.5 にしたときは、書き手と同じ設定（effort は送らない）
+  assert.deepEqual(topicSettings('claude-haiku-4-5'), { max_tokens: 16000, temperature: 0.85 });
   assert.deepEqual(params.output_config.format.schema.properties.topics.items.properties.category.enum, CATEGORIES);
   // 渡すもの：番号つきの事実・書いてはいけないこと・既存の記事と題材・ページの受け持ち・日付と季節
   assert.match(params.system, /\[F1\] /);
@@ -710,7 +724,7 @@ await test('題材を足す：30本未満なら候補を出させ、確かめて
   assert.equal(rec.addedCount, GOOD_TOPICS.length);
   assert.deepEqual(rec.acceptedTitles, GOOD_TOPICS.map((t) => t.title));
   assert.ok(rec.rejected.every((x) => x.reasons.length > 0));
-  assert.equal(rec.model, 'claude-haiku-4-5');
+  assert.equal(rec.model, 'claude-haiku-5-5');
   assert.equal(typeof rec.seconds, 'number');
 });
 
@@ -843,6 +857,10 @@ await test('題材が尽きたら、記事の回の中で1回だけ足し、足�
   assert.equal(r.replenish.status, 'added');
   assert.equal(r.replenish.added, GOOD_TOPICS.length);
   assert.equal(client.topicCalls, 1);
+  // 題材を出させるのは Haiku 5.5（ストリーミング）、記事を書く・事実確認は Haiku 4.5 のまま
+  const isTopicCall = (c) => Boolean(c.params.output_config?.format?.schema?.properties?.topics);
+  assert.ok(client.calls.filter(isTopicCall).every((c) => c.params.model === 'claude-haiku-5-5' && c.streamed));
+  assert.ok(client.calls.filter((c) => !isTopicCall(c)).every((c) => c.params.model === 'claude-haiku-4-5' && !c.streamed));
   const post = ops.files.get(postPath(DATE, r.slug)).body;
   const intent = parsePostMeta(post, `${DATE}-${r.slug}.md`).intent;
   assert.ok(GOOD_TOPICS.some((t) => t.intent === intent), '足した題材の検索語が前付けに入る');
