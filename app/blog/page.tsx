@@ -22,8 +22,8 @@ const crumbs = [
   { name: '読みもの', href: '/blog' },
 ];
 
-export default function BlogIndexPage() {
-  const posts = getAllPosts();
+export default async function BlogIndexPage() {
+  const posts = await getAllPosts();
   const categoryKeys = Object.keys(blogCategories) as BlogCategory[];
   const counts = Object.fromEntries(
     categoryKeys.map((k) => [k, posts.filter((p) => p.category === k).length]),

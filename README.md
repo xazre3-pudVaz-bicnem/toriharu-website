@@ -5,7 +5,7 @@
 - Next.js 16（App Router）／ TypeScript ／ Tailwind CSS v4
 - ページはすべて静的生成（Server Components 中心。本文はJavaScriptなしで読めます）。
   期間限定の案内を期間どおりに出し入れするため、1時間ごとに作り直しています
-- ブログは Markdown ＋ GitHub Actions による1日1本の自動投稿
+- ブログは Markdown ＋ 1日1本の自動投稿（2026年12月7日から Vercel Cron。新しい記事は Vercel Blob に置く）
 
 ---
 
@@ -27,8 +27,10 @@ npm run lint         # ESLint
 | 変数 | 用途 |
 | --- | --- |
 | `NEXT_PUBLIC_SITE_URL` | 省略可。本番の絶対URL。**Vercel の本番デプロイでは、未設定でもプロジェクトの本番ドメイン（現在は `https://www.toriharu-wakayama.com`）が自動で使われます。**それ以外（手元・プレビュー）で未設定の場合は、canonical・OG・sitemap を出力せず、robots.txt が全面 Disallow になります。プレビューURLが誤ってインデックスされるのを防ぐための仕組みです。 |
-| `ANTHROPIC_API_KEY` | ブログ自動生成用。GitHub の Secrets に設定します（ソースには書かない） |
-| `ANTHROPIC_MODEL` | 省略可。既定は `claude-haiku-4-5` |
+| `ANTHROPIC_API_KEY` | ブログ自動生成用。Vercel の環境変数（Production・Sensitive）に設定済み（ソースには書かない） |
+| `ANTHROPIC_MODEL` | 省略可。既定は `claude-haiku-4-5`（Vercel の環境変数に設定済み） |
+| `CRON_SECRET` | 自動投稿の Cron の合言葉。Vercel の環境変数（Production・Sensitive）。Vercel Cron が自動で送る |
+| `BLOB_READ_WRITE_TOKEN` | 自動投稿の記事の置き場所（Vercel Blob）。ストアをプロジェクトにつなぐと Vercel が入れる。手元に無ければ `content/blog` の記事だけを出す |
 
 ---
 
@@ -162,27 +164,63 @@ data/
 
 ## ブログの自動投稿
 
-`.github/workflows/daily-blog.yml` が **日本時間で毎朝9:20** に動きます。
+**2026年12月7日から、Vercel の中で完結しています**（GitHub のアカウントの制限で、GitHub Actions と
+Vercel への push の通知が止まったため。依頼者の方針）。GitHub への push も再デプロイも要りません。
 
-1. `scripts/topics.mjs` から、まだ書いていないテーマを1つ選ぶ
-2. Claude（既定は Haiku）で記事を生成
-3. 検証（文字数・内部リンク・重複タイトル・禁止表現）を通ったものだけ採用
-4. `content/blog/YYYY-MM-DD-スラッグ.md` に保存し、ビルドが通ることを確認してから push
+1. **Vercel Cron**（`vercel.json` の `crons`）が **日本時間で毎朝9:20** に `/api/cron/daily-post` を呼ぶ
+2. `scripts/topics.mjs` から、まだ書いていないテーマを1つ選ぶ（`content/blog` と Vercel Blob の記事の両方を見る）
+3. Claude（Vercel の環境変数 `ANTHROPIC_MODEL`。未設定なら `claude-haiku-4-5`）で記事を生成
+4. 検証（文字数・内部リンク・重複タイトル・禁止表現）と事実確認を通ったものだけ採用
+5. **Vercel Blob**（非公開のストア `toriharu-website-blog`）の `blog/posts/YYYY-MM-DD/スラッグ.md` に保存し、
+   サイトを描き直す（ISR。トップの新着・一覧・記事・sitemap.xml）
 
-### 準備
+中身は `scripts/generate-blog-post.mjs` の `runDailyPost()`（もとの GitHub Actions と同じ処理）。
+Cron の入口は `app/api/cron/daily-post/route.ts`、保存先と二重投稿の防止は `scripts/blog-blob.mjs`。
+サイトは `content/blog`（手書きの記事と、12月5日までの自動投稿）と Blob の記事を合わせて出します
+（`lib/blog.ts`。同じ slug・同じテーマなら `content/blog` を優先）。
 
-GitHub リポジトリの設定で以下を登録してください。
+- **予備の回**：日本時間 14:20 に `/api/cron/daily-post?slot=backup`。その日の記事がまだ無ければ書く
+  （朝に通らなかったときは、別のテーマにずらす）。あれば、本番のページに出ているかを確かめる
+- **その日の記事があれば何もしない**（Blob と `content/blog` の両方を見る）。同時に2つ動かないよう、
+  Blob に鍵（`blog/locks/YYYY-MM-DD.json`）を置く
+- **検査・事実確認に通らなかった日は、何も公開しない**（下書きも公開しない）。最後の原稿と指摘は、実行の記録に残る
 
-- **Secrets** → `ANTHROPIC_API_KEY`
-- **Variables**（任意）→ `ANTHROPIC_MODEL` / `NEXT_PUBLIC_SITE_URL`
+### 記録を見る
 
-### 手元で内容だけ確認する
+毎回の結果は Vercel Blob の `blog/runs/YYYY-MM-DD/時刻-回-結果-テーマ.json` に残ります
+（結果は published・skipped・draft・failed。draft は検査に通らなかった日で、最後の原稿と指摘つき）。
+
+- Vercel のダッシュボード → プロジェクト toriharu-website → Storage → `toriharu-website-blog` → Browse
+- 経過のログ：Vercel の Logs で `blog.daily` を検索
+
+### 手で動かす・止める
 
 ```bash
+# 本番で1回動かす（その日の記事があれば何もしない）。プロジェクトに link したフォルダで
+vercel crons run /api/cron/daily-post
+```
+
+- Git Bash では先頭に `MSYS_NO_PATHCONV=1` を付けてください（パスが書き換えられるため）
+- 止める：`vercel.json` の `crons` を消して本番に公開する（またはダッシュボード → Settings → Cron Jobs で止める）
+- GitHub Actions の方式（`.github/workflows/daily-blog.yml`）は、定時の実行（schedule）を外してあります。
+  手で動かすときだけ入力 `legacy` に `yes`。**2つの方式を同時に使わない**
+  （Blob の記事は `content/blog` からは見えないので、同じ日に2本になりうる）
+- Blob の記事を Git に移すときは、`content/blog/YYYY-MM-DD-スラッグ.md` としてそのまま置けます（同じ形）
+
+### 準備（済み）
+
+Vercel のプロジェクトの環境変数（Production）に `ANTHROPIC_API_KEY`・`ANTHROPIC_MODEL`・`CRON_SECRET`・
+`BLOB_READ_WRITE_TOKEN` があります。値はチャットやソースに書かないでください。
+
+### 試験・手元で内容だけ確認する
+
+```bash
+npm run blog:test    # 偽の Claude とメモリーの Blob で流れを確かめる（お金も通信も使わない）
 ANTHROPIC_API_KEY=xxx DRY_RUN=1 npm run blog:generate
 ```
 
-ファイルを書かず、生成された記事を標準出力に表示します。
+`DRY_RUN=1` はファイルを書かず、生成された記事を標準出力に表示します（`DRY_RUN` なしで動かすと
+`content/blog` に書きます。Vercel Cron と二重にならないよう、ふだんは使わない）。
 
 ### 記事が創作しないための仕組み
 
@@ -201,8 +239,8 @@ ANTHROPIC_API_KEY=xxx DRY_RUN=1 npm run blog:generate
 
 機械的な検証を通った記事は、もう一度AIに渡して「店について書いた文が、事実の一覧で裏づけられるか」を
 確かめています（事実確認）。正規表現では拾えない創作、たとえば「持ち帰りを見越してタレの濃さを変えている」
-のような文を止めるためです。問題が見つかったときは、その指摘を添えて同じ記事を直させ、3回で直らなければ
-その日は投稿しません。
+のような文を止めるためです。問題が見つかったときは、その指摘を添えて同じ記事を直させ、最初の1回と直し4回（計5回）で直らなければ
+その日は投稿しません（2026年12月7日に、直しを2回から4回に増やしました）。
 
 **店の情報が変わったら `data/verified-facts.json` も更新してください。**
 ここを直さないと、AIは古い情報のまま書き続けます。サイトの各ページに書いている店の事実（価格、予約の目安、

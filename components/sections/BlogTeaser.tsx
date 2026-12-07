@@ -3,8 +3,8 @@ import Reveal from '@/components/ui/Reveal';
 import SectionLabel from '@/components/ui/SectionLabel';
 import { blogCategories, formatDate, getAllPosts } from '@/lib/blog';
 
-export default function BlogTeaser({ limit = 4 }: { limit?: number }) {
-  const posts = getAllPosts().slice(0, limit);
+export default async function BlogTeaser({ limit = 4 }: { limit?: number }) {
+  const posts = (await getAllPosts()).slice(0, limit);
   if (posts.length === 0) return null;
 
   return (

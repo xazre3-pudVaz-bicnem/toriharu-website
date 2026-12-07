@@ -8,9 +8,11 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "blog:generate": "node scripts/generate-blog-post.mjs"
+    "blog:generate": "node scripts/generate-blog-post.mjs",
+    "blog:test": "node scripts/blog-e2e.mjs"
   },
   "dependencies": {
+    "@vercel/blob": "^2.9.0",
     "gray-matter": "^4.0.3",
     "next": "^16.3.2",
     "react": "^19.2.8",

@@ -1,6 +1,8 @@
 import type { MetadataRoute } from 'next';
+import { unstable_cache } from 'next/cache';
 import { getAllPosts } from '@/lib/blog';
 import { siteUrl } from '@/lib/site';
+import { BLOB_TAG } from '@/scripts/blog-blob.mjs';
 
 const staticRoutes: { path: string; priority: number; changeFrequency: MetadataRoute.Sitemap[number]['changeFrequency'] }[] = [
   { path: '/', priority: 1, changeFrequency: 'weekly' },
@@ -22,12 +24,32 @@ const staticRoutes: { path: string; priority: number; changeFrequency: MetadataR
  */
 const showsLatestPosts = new Set(['/', '/blog']);
 
-export default function sitemap(): MetadataRoute.Sitemap {
+/*
+ * 2026-12-07 から、自動投稿の記事はデプロイなしで増える（Vercel Blob。lib/blog.ts）。
+ * **要求ごとに関数で返す（force-dynamic）**。中身は Next.js のキャッシュに1時間置き（デプロイごとに別の鍵）、
+ * Cron が記事を公開したら revalidateTag(BLOB_TAG) で捨てる（app/api/cron/daily-post）→ 次の要求から新しい記事が載る。
+ * ISR（revalidate）にしない理由：Vercel のビルド（Next.js 16 のビルドアダプター）は、ビルドで作った /sitemap.xml を
+ * ただの静的ファイルにするので、revalidate も revalidateTag も効かない（2026-12-07、同じ仕組みのほかのサイトの本番で確認。
+ * この店の本番の /sitemap.xml も Content-Disposition: inline; filename="sitemap.xml" の静的ファイルだった）
+ */
+export const dynamic = 'force-dynamic';
+
+const cachedSitemap = unstable_cache(buildSitemap, ['toriharu-sitemap-v1', process.env.VERCEL_DEPLOYMENT_ID ?? 'local'], {
+  tags: [BLOB_TAG],
+  revalidate: 3600,
+});
+
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  // キャッシュから戻ると日付は文字列（JSON）になるが、lastModified は文字列でも同じ <lastmod> になる
+  return cachedSitemap();
+}
+
+async function buildSitemap(): Promise<MetadataRoute.Sitemap> {
   // 本番URLが決まらないとき（手元・プレビュー）は何も出力しない（誤インデックス防止）
   if (!siteUrl) return [];
   const base = siteUrl;
 
-  const posts = getAllPosts();
+  const posts = await getAllPosts();
   const latest = posts[0]?.updatedAt;
 
   return [

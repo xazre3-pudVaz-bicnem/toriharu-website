@@ -14,15 +14,19 @@ import { shop } from '@/data/shop';
 
 type Params = { slug: string };
 
-export function generateStaticParams(): Params[] {
-  return getAllPosts().map((p) => ({ slug: p.slug }));
+export async function generateStaticParams(): Promise<Params[]> {
+  return (await getAllPosts()).map((p) => ({ slug: p.slug }));
 }
 
-export const dynamicParams = false;
+/*
+ * ビルドのあとに Vercel Cron が Vercel Blob へ公開した記事（2026-12-07 から。lib/blog.ts）も出すため、
+ * ビルドの時に無かった slug も、最初に開かれたときに描く。記事が無ければ notFound() で 404。
+ */
+export const dynamicParams = true;
 
 export async function generateMetadata({ params }: { params: Promise<Params> }): Promise<Metadata> {
   const { slug } = await params;
-  const post = getPost(slug);
+  const post = await getPost(slug);
   if (!post) return { title: '記事が見つかりません' };
 
   return buildMetadata({
@@ -47,11 +51,11 @@ const internalLinks = [
 
 export default async function BlogPostPage({ params }: { params: Promise<Params> }) {
   const { slug } = await params;
-  const post = getPost(slug);
+  const post = await getPost(slug);
   if (!post) notFound();
 
   const { html, headings } = renderMarkdown(post.content);
-  const related = getRelatedPosts(post, 3);
+  const related = await getRelatedPosts(post, 3);
   const category = blogCategories[post.category];
 
   const crumbs = [

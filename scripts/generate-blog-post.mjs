@@ -2,7 +2,15 @@
 /**
  * トリハル｜ブログ記事の自動生成（1日1本）
  *
- * 実行は GitHub Actions からのみ。Vercel のビルド時・リクエスト時には走りません。
+ * 【2026-12-07 から、毎日の投稿は Vercel Cron が行う】（vercel.json の crons → app/api/cron/daily-post/route.ts）
+ *   GitHub のアカウントの制限で Actions と Vercel への push の通知が止まったため（依頼者の方針：Vercel の中で完結させる）。
+ *   Vercel の関数はこのファイルの runDailyPost() をそのまま使い（題材の選び方・書かせ方・検査・事実確認は同じ）、
+ *   記事は Git ではなく Vercel Blob に置く（scripts/blog-blob.mjs。サイトは content/blog と合わせて読む：lib/blog.ts）。
+ *   GitHub への push も再デプロイも要らない（ISR で表示）。
+ *
+ * このファイルを直接動かしたとき（手元・GitHub Actions の legacy）は、もとのとおり content/blog に書く。
+ * **Vercel Cron と同時に使わないこと**（Blob の記事は content/blog からは見えないので、同じ日に2本になりうる）。
+ * リポジトリのルートで動かす（npm run blog:generate）。
  * APIキーは環境変数 ANTHROPIC_API_KEY から読み込みます（ソースには絶対に書かない）。
  *
  *   ANTHROPIC_API_KEY … 必須
@@ -14,14 +22,21 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import Anthropic from '@anthropic-ai/sdk';
 
 import { topics, categoryLinks } from './topics.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+/*
+ * 置き場所はリポジトリのルート（process.cwd()）から決める。Vercel の関数（app/api/cron/daily-post）も
+ * このファイルを読み込むため、import.meta.url（まとめて書き出したあとは、もとのファイルの場所を指さない）は使わない。
+ */
+const ROOT = process.cwd();
 const BLOG_DIR = path.join(ROOT, 'content', 'blog');
-const FACTS = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'verified-facts.json'), 'utf8'));
+
+/** 店の事実（data/verified-facts.json）。手元・Actions はファイルから読み、Vercel の関数は import した JSON を渡す */
+export function readFacts() {
+  return JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'verified-facts.json'), 'utf8'));
+}
 
 const MODEL = process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-4-5';
 const DRY_RUN = process.env.DRY_RUN === '1';
@@ -31,35 +46,58 @@ const DRY_RUN = process.env.DRY_RUN === '1';
  * temperature を付けると 400 になるので、Variables の ANTHROPIC_MODEL で新しいモデルに
  * 替えたときは送らない（考える分の出力もあるので max_tokens も大きめにしてある）。
  */
-const ACCEPTS_TEMPERATURE = /^claude-(haiku-4-5|sonnet-4-[56]|opus-4-[156])(-|$)/.test(MODEL);
+const acceptsTemperature = (model) => /^claude-(haiku-4-5|sonnet-4-[56]|opus-4-[156])(-|$)/.test(model);
+
+/*
+ * 考える量（output_config.effort）を受け付けるモデル（Haiku 5.5・Sonnet 4.6 以降・Opus 4.5 以降など）。
+ * 書く・直す呼び出しだけ high にする（2026-12-07、依頼者「Haiku のまま、考える量と直す回数を増やす」。
+ * Haiku 5.5 の既定は medium）。claude-haiku-4-5 は effort を受け付けない（送ると 400）ので、何も送らない。
+ * 事実確認の呼び出しは、これまでどおり effort を送らない（確かめる厳しさを変えないため）。
+ */
+export const acceptsEffort = (model) => /^claude-(haiku-[5-9]|sonnet-(4-[6-9]|[5-9])|opus-(4-[5-9]|[5-9])|fable-|mythos-)/.test(model);
+const WRITE_EFFORT = 'high';
+
+/**
+ * 直す回数の上限（1回目のあと、指摘を添えて直させる回数）。2026-12-07 に 2 から 4 にした（依頼者の方針）。
+ * 機械の検査と事実確認の両方に通らなければ公開しないのは同じ。
+ */
+export const MAX_REVISIONS = 4;
+
+/** Claude API の1回の呼び出しの時間の上限（ミリ秒）。考える量 high でも収まるように（再試行は createClient で1回） */
+const CALL_TIMEOUT_MS = 180_000;
 
 /** まだ書いていない題材がこの数以下になったら、Actions に警告を出す */
 const TOPICS_WARN_AT = 7;
 
 /* ───────────── ユーティリティ ───────────── */
 
-/** 日本時間の今日（Actions は UTC で動くため必ず JST に直す） */
-function todayJst() {
-  const now = new Date(Date.now() + 9 * 60 * 60 * 1000);
-  return now.toISOString().slice(0, 10);
+/** 日本時間の今日（Actions・Vercel は UTC で動くため必ず JST に直す） */
+export function todayJst(now = new Date()) {
+  const jst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
+  return jst.toISOString().slice(0, 10);
 }
 
-function readExistingPosts() {
-  if (!fs.existsSync(BLOG_DIR)) return [];
+/** 記事ファイル（前付き Markdown）から、題材選び・重複の検査に使う項目を読む（content/blog と Vercel Blob で共通） */
+export function parsePostMeta(text, file) {
+  // Windows で取り出したファイルは改行が CRLF のことがある
+  const raw = text.replace(/\r\n/g, '\n');
+  const fm = /^---\n([\s\S]*?)\n---/.exec(raw);
+  const get = (key) => {
+    const m = fm ? new RegExp(`^${key}:\\s*(.*)$`, 'm').exec(fm[1]) : null;
+    return m ? m[1].trim().replace(/^["']|["']$/g, '') : '';
+  };
+  // slug が無いときはファイル名（lib/blog.ts と同じ決め方）
+  return { file, slug: get('slug') || file.replace(/\.md$/, ''), title: get('title'), intent: get('intent') };
+}
+
+/** content/blog の記事（dir は試験用）。ファイル名（日付から始まる）の順 */
+export function readExistingPosts(dir = BLOG_DIR) {
+  if (!fs.existsSync(dir)) return [];
   return fs
-    .readdirSync(BLOG_DIR)
+    .readdirSync(dir)
     .filter((f) => f.endsWith('.md'))
-    .map((f) => {
-      // Windows で取り出したファイルは改行が CRLF のことがある
-      const raw = fs.readFileSync(path.join(BLOG_DIR, f), 'utf8').replace(/\r\n/g, '\n');
-      const fm = /^---\n([\s\S]*?)\n---/.exec(raw);
-      const get = (key) => {
-        const m = fm ? new RegExp(`^${key}:\\s*(.*)$`, 'm').exec(fm[1]) : null;
-        return m ? m[1].trim().replace(/^["']|["']$/g, '') : '';
-      };
-      // slug が無いときはファイル名（lib/blog.ts と同じ決め方）
-      return { file: f, slug: get('slug') || f.replace(/\.md$/, ''), title: get('title'), intent: get('intent') };
-    });
+    .sort()
+    .map((f) => parsePostMeta(fs.readFileSync(path.join(dir, f), 'utf8'), f));
 }
 
 /** バイグラムの Dice 係数。既存記事と似すぎたタイトルを弾く。 */
@@ -78,8 +116,12 @@ function similarity(a, b) {
   return (2 * hit) / (A.size + B.size);
 }
 
-/** まだ書いていないトピックを選ぶ。全部書き終えたら、いちばん古いものを更新候補に回す。 */
-function pickTopic(existing) {
+/**
+ * まだ書いていないトピックを選ぶ。全部書き終えたら、いちばん古いものを更新候補に回す。
+ * offset は、その日に公開できなかった回数（Vercel Cron の予備の回が、朝に落ちた題材をもう一度選ばないように。
+ * 実行の記録 blog/runs/<日付>/ で数える。ふだんの1回目は 0 で、これまでと同じ題材になる）。
+ */
+export function pickTopic(existing, { date = todayJst(), offset = 0 } = {}) {
   const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
   const unused = topics.filter((t) => !usedIntents.has(t.intent));
 
@@ -91,14 +133,14 @@ function pickTopic(existing) {
     );
     const pool = preferred.length > 0 ? preferred : unused;
     // 日付で決定的に選ぶ（同じ日に二重実行しても同じ記事になる）
-    const seed = Number(todayJst().replace(/-/g, ''));
-    return pool[seed % pool.length];
+    const seed = Number(date.replace(/-/g, ''));
+    return pool[(seed + offset) % pool.length];
   }
 
   return null;
 }
 
-function slugify(intent, category) {
+export function slugify(intent, category) {
   const romaji = intent
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .trim()
@@ -127,7 +169,7 @@ const linkPages = {
   '/seasonal': '季節限定の商品（クリスマスチキンなど）。季節の行事や食べ方の一般論のリンク先には使わない',
 };
 
-function buildSystemPrompt() {
+function buildSystemPrompt(FACTS) {
   return `あなたは、和歌山市南大工町にある焼き鳥・鰻の持ち帰り専門店「トリハル」の公式サイトで、読みものを書く書き手です。
 
 ## 店について（この一覧にあることだけを事実として書いてよい）
@@ -470,7 +512,7 @@ function validate(article, existing) {
  * 直しのときは、前回の出力と問題点を続けて渡し、その記事を直させる
  * （前回の記事を見せずに「直して」と頼むと、一から別の記事を書き、別の問題が出る）。
  */
-async function generate(client, topic, existing, attempt, previous) {
+async function generate(client, topic, existing, attempt, previous, { model, facts, signal }) {
   const messages = [{ role: 'user', content: buildUserPrompt(topic, existing.map((p) => p.title)) }];
   if (previous) {
     messages.push(
@@ -490,14 +532,20 @@ async function generate(client, topic, existing, attempt, previous) {
     );
   }
 
-  const res = await client.messages.create({
-    model: MODEL,
-    // 新しいモデルは考える分も出力に数えるので余裕を持たせる（使った分だけの課金）
-    max_tokens: 16000,
-    ...(ACCEPTS_TEMPERATURE ? { temperature: attempt === 0 ? 0.85 : 0.7 } : {}),
-    system: buildSystemPrompt(),
-    messages,
-  });
+  const effort = acceptsEffort(model);
+  const res = await client.messages.create(
+    {
+      model,
+      // 新しいモデルは考える分も出力に数えるので余裕を持たせる（使った分だけの課金）。
+      // 考える量を high にするモデルでは、考える分が増えるので 32000（2026-12-07）
+      max_tokens: effort ? 32000 : 16000,
+      ...(acceptsTemperature(model) ? { temperature: attempt === 0 ? 0.85 : 0.7 } : {}),
+      ...(effort ? { output_config: { effort: WRITE_EFFORT } } : {}),
+      system: buildSystemPrompt(facts),
+      messages,
+    },
+    { signal },
+  );
 
   if (res.stop_reason === 'max_tokens') throw new Error('出力が max_tokens で途中で切れました');
 
@@ -509,7 +557,7 @@ async function generate(client, topic, existing, attempt, previous) {
 
 /* ───────────── 事実確認 ───────────── */
 
-function buildFactCheckPrompt() {
+function buildFactCheckPrompt(FACTS) {
   return `あなたは、和歌山市南大工町にある焼き鳥・鰻の持ち帰り専門店「トリハル」の公式サイトで、公開前の記事の事実確認を担当しています。
 
 ## 店について確認できている事実（これがすべてです）
@@ -556,15 +604,18 @@ const factCheckSchema = {
  * 店について書いた文が、事実の一覧で裏づけられるかを別の呼び出しで確かめる。
  * 正規表現では拾えない創作（「持ち帰りを見越してタレを調整している」など）を止めるため。
  */
-async function factCheck(client, article) {
-  const res = await client.messages.create({
-    model: MODEL,
-    // 新しいモデルは考える分も数えるので、2000 では最後まで終わらないことがある
-    max_tokens: 16000,
-    system: buildFactCheckPrompt(),
-    messages: [{ role: 'user', content: `次の記事を確認してください。\n\n# ${article.title}\n\n${article.body}` }],
-    output_config: { format: { type: 'json_schema', schema: factCheckSchema } },
-  });
+async function factCheck(client, article, { model, facts, signal }) {
+  const res = await client.messages.create(
+    {
+      model,
+      // 新しいモデルは考える分も数えるので、2000 では最後まで終わらないことがある
+      max_tokens: 16000,
+      system: buildFactCheckPrompt(facts),
+      messages: [{ role: 'user', content: `次の記事を確認してください。\n\n# ${article.title}\n\n${article.body}` }],
+      output_config: { format: { type: 'json_schema', schema: factCheckSchema } },
+    },
+    { signal },
+  );
   if (res.stop_reason !== 'end_turn') {
     throw new Error(`事実確認が最後まで終わりませんでした（${res.stop_reason}）`);
   }
@@ -628,111 +679,41 @@ function pruneSentences(body, sentences) {
   return { body: out, removed };
 }
 
-/* ───────────── main ───────────── */
+/* ───────────── 1日1本の流れ（Vercel Cron と手元で共通） ───────────── */
 
-async function main() {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    console.error('ANTHROPIC_API_KEY が設定されていません。');
-    process.exit(1);
-  }
+/**
+ * Claude API のクライアント（キーが無ければ null）。1回の呼び出しは最長 CALL_TIMEOUT_MS、再試行は1回。
+ * 時間の上限を明示するので、max_tokens 32000 の呼び出しでも SDK の「長い要求はストリーミングで」の止めに掛からない。
+ */
+export function createClient(apiKey = process.env.ANTHROPIC_API_KEY) {
+  return apiKey ? new Anthropic({ apiKey, timeout: CALL_TIMEOUT_MS, maxRetries: 1 }) : null;
+}
 
-  const date = todayJst();
-  const existing = readExistingPosts();
+/** content/blog に書く保存先（手元・GitHub Actions の legacy）。Vercel の関数では scripts/blog-blob.mjs の BlobStore */
+export function fileStore(dir = BLOG_DIR) {
+  return {
+    kind: 'file',
+    async todaysPost(date) {
+      const p = readExistingPosts(dir).find((x) => x.file.startsWith(date));
+      return p ? { slug: p.slug, title: p.title } : null;
+    },
+    async acquireLock() {
+      return { ok: true, ref: null };
+    },
+    async listExisting() {
+      return readExistingPosts(dir);
+    },
+    async save({ filename, content }) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, filename), content, 'utf8');
+      return { location: `content/blog/${filename}` };
+    },
+    async release() {},
+  };
+}
 
-  if (existing.some((p) => p.file.startsWith(date))) {
-    console.log(`${date} の記事はすでにあります。何もしません。`);
-    return;
-  }
-
-  const topic = pickTopic(existing);
-  if (!topic) {
-    // 何もせずに緑で終わると、題材が尽きたことに誰も気づかない。失敗にして知らせる
-    console.error('すべてのトピックを書き終えています。scripts/topics.mjs に題材を足してください。');
-    process.exitCode = 1;
-    return;
-  }
-
-  const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
-  const remaining = topics.filter((t) => !usedIntents.has(t.intent)).length;
-  if (remaining <= TOPICS_WARN_AT) {
-    console.log(`::warning::まだ書いていない題材が残り${remaining}本です（今日の分を含む）。scripts/topics.mjs に題材を足してください。`);
-  }
-
-  console.log(`テーマ: ${topic.title}（${topic.category}／${topic.intent}）`);
-  console.log(`モデル: ${MODEL}`);
-
-  const client = new Anthropic({ apiKey });
-
-  let article = null;
-  let previous = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    let text;
-    try {
-      text = await generate(client, topic, existing, attempt, previous);
-    } catch (err) {
-      console.warn(`生成に失敗しました（${attempt + 1}回目）: ${err.message}`);
-      continue;
-    }
-
-    let candidate = null;
-    let errors;
-    try {
-      candidate = extractJson(text);
-      errors = validate(candidate, existing);
-    } catch {
-      errors = ['出力がJSONとして読み取れませんでした。JSONだけを返してください。'];
-    }
-
-    // 機械的な検証を通ったものだけ、事実確認にかける
-    if (errors.length === 0) {
-      const describe = (list) => list.map((u) => `「${u.sentence.trim().slice(0, 40)}」— ${u.reason}`);
-      try {
-        let unsupported = await factCheck(client, candidate);
-        // 裏づけが無いとされた文は、まず削ってみる（書き直させると別の推測が増える）。
-        // 削った記事も機械の検証と事実確認を通ったときだけ使う
-        if (unsupported.length > 0) {
-          const pruned = pruneSentences(candidate.body, unsupported.map((u) => u.sentence));
-          if (pruned) {
-            const prunedCandidate = { ...candidate, body: pruned.body };
-            const prunedErrors = validate(prunedCandidate, existing);
-            if (prunedErrors.length === 0) {
-              const again = await factCheck(client, prunedCandidate);
-              console.log(
-                `裏づけの無い${pruned.removed.length}文を削りました（${attempt + 1}回目）: ${pruned.removed.map((s) => `「${s.slice(0, 40)}」`).join(' ')}` +
-                  `→ もう一度の事実確認で指摘 ${again.length}件`,
-              );
-              candidate = prunedCandidate;
-              text = JSON.stringify(prunedCandidate, null, 2);
-              unsupported = again;
-            } else {
-              console.log(`裏づけの無い文を削ると検証に通らないため、書き直しに回します: ${prunedErrors.join(' / ')}`);
-            }
-          }
-        }
-        errors = describe(unsupported);
-      } catch (err) {
-        console.warn(`事実確認に失敗しました（${attempt + 1}回目）: ${err.message}`);
-        continue;
-      }
-    }
-
-    if (errors.length === 0) {
-      article = candidate;
-      break;
-    }
-    console.warn(`検証に通りませんでした（${attempt + 1}回目）: ${errors.join(' / ')}`);
-    if (text.trim()) previous = { text, errors };
-  }
-
-  if (!article) {
-    console.error('3回試しましたが、公開できる記事になりませんでした。今日は投稿しません。');
-    process.exitCode = 1;
-    return;
-  }
-
-  const slug = slugify(topic.intent, topic.category);
-  const filename = `${date}-${slug}.md`;
+/** 公開する記事のファイル（前付き Markdown）。content/blog と Vercel Blob で同じ形（Blob の記事は、そのまま content/blog に移せる） */
+export function buildPostFile({ article, slug, date, topic }) {
   const tags = article.tags.slice(0, 5).map((t) => `"${escapeYaml(t)}"`).join(', ');
 
   const frontmatter = [
@@ -749,26 +730,223 @@ async function main() {
     '',
   ].join('\n');
 
-  const content = `${frontmatter}${String(article.body).trim()}\n`;
-
-  if (DRY_RUN) {
-    console.log('--- DRY RUN ---');
-    console.log(filename);
-    console.log(content);
-    return;
-  }
-
-  fs.mkdirSync(BLOG_DIR, { recursive: true });
-  fs.writeFileSync(path.join(BLOG_DIR, filename), content, 'utf8');
-  console.log(`書き出しました: content/blog/${filename}`);
-  console.log(`タイトル: ${article.title}`);
+  return `${frontmatter}${String(article.body).trim()}\n`;
 }
 
-export { validate, readExistingPosts, pruneSentences };
+/**
+ * 1日1本の流れ。Vercel Cron（app/api/cron/daily-post/route.ts。保存先は BlobStore）と、
+ * このファイルを直接動かしたとき（保存先は fileStore＝content/blog）で同じ。
+ *
+ *   1. その日（日本時間）の記事があれば、何もしない（Blob のときは Blob と content/blog の両方を見る）
+ *   2. その日の鍵を取る（Blob のとき。同時に2つ動かさない）
+ *   3. まだ書いていない題材を選ぶ → 書かせる → 機械の検査 → 事実確認（裏づけの無い文は、まず削って確かめ直す）。
+ *      通らなければ、指摘を添えて同じ記事を直させる（1回目＋最大 MAX_REVISIONS 回）
+ *   4. 通った記事だけを保存する。通らなければ何も公開しない（その日は投稿しない。下書きも作らない）
+ *
+ * budgetMs：これを過ぎたら、新しい試行を始めない。deadline（時刻）：これを過ぎたら、呼び出し中の Claude API も打ち切る。
+ * 返す形：{ status: published | skipped | draft | failed | dry-run, reason, date, model, effort, topic, topicId, slug, title,
+ *          filename, attempts, problems（試行ごとの指摘）, removed（削った文）, remainingTopics,
+ *          article（draft＝検査に通らなかった最後の原稿）, content（dry-run）, durationMs }
+ */
+export async function runDailyPost({
+  store,
+  facts,
+  client = createClient(),
+  model = MODEL,
+  now = new Date(),
+  dryRun = false,
+  topicOffset = 0,
+  budgetMs = Infinity,
+  deadline = Infinity,
+  log = console,
+}) {
+  const started = Date.now();
+  const date = todayJst(now);
+  const effort = acceptsEffort(model) ? WRITE_EFFORT : null;
+  const run = { store, facts, client, model, effort, date, dryRun, topicOffset, budgetMs, deadline, log, started, about: {} };
+  const done = (r) => ({ date, model, effort, ...run.about, ...r, durationMs: Date.now() - started });
 
-// 検証だけをテストから読み込めるよう、直接実行されたときだけ記事を生成する
-const isMain =
-  process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+  if (!client) return done({ status: 'failed', reason: 'ANTHROPIC_API_KEY が設定されていません。' });
+
+  const today = await store.todaysPost(date);
+  if (today) {
+    return done({ status: 'skipped', reason: `${date} の記事はすでにあります。何もしません。`, slug: today.slug, title: today.title });
+  }
+
+  const lock = dryRun ? { ok: true, ref: null } : await store.acquireLock(date);
+  if (!lock.ok) return done({ status: 'skipped', reason: lock.reason });
+
+  try {
+    return done(await writePost(run));
+  } catch (err) {
+    return done({ status: 'failed', reason: err instanceof Error ? err.message : String(err) });
+  } finally {
+    if (lock.ref) await store.release(lock.ref);
+  }
+}
+
+/** 題材を選び、書かせて検査し、通れば保存する（runDailyPost の中身。もとの main() の流れ） */
+async function writePost(run) {
+  const { store, facts, client, model, effort, date, dryRun, topicOffset, budgetMs, deadline, log, started } = run;
+  // ファイル名（日付から始まる）の順。直近の記事のカテゴリを避けるのに使う
+  const existing = [...(await store.listExisting())].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+
+  const topic = pickTopic(existing, { date, offset: topicOffset });
+  if (!topic) {
+    // 何もせずに緑で終わると、題材が尽きたことに誰も気づかない。失敗にして知らせる
+    return { status: 'failed', reason: 'すべてのトピックを書き終えています。scripts/topics.mjs に題材を足してください。' };
+  }
+
+  const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
+  const remaining = topics.filter((t) => !usedIntents.has(t.intent)).length;
+  if (remaining <= TOPICS_WARN_AT) {
+    log.log(`::warning::まだ書いていない題材が残り${remaining}本です（今日の分を含む）。scripts/topics.mjs に題材を足してください。`);
+  }
+  const slug = slugify(topic.intent, topic.category);
+  run.about = { topic: { title: topic.title, category: topic.category, intent: topic.intent }, topicId: slug, remainingTopics: remaining };
+
+  log.log(`テーマ: ${topic.title}（${topic.category}／${topic.intent}）`);
+  log.log(`モデル: ${model}${effort ? `（書く・直す考える量: ${effort}）` : ''}`);
+
+  // 呼び出しごとに渡すもの。deadline があれば、その時刻で Claude API の呼び出しを打ち切る
+  const call = () => ({
+    model,
+    facts,
+    signal: Number.isFinite(deadline) ? AbortSignal.timeout(Math.max(1000, deadline - Date.now())) : undefined,
+  });
+
+  let article = null;
+  let previous = null;
+  let lastCandidate = null;
+  let attempts = 0;
+  const problems = [];
+  const removed = [];
+  for (let attempt = 0; attempt <= MAX_REVISIONS; attempt += 1) {
+    if (attempt > 0 && Date.now() - started > budgetMs) {
+      log.warn(`時間の上限（${Math.round(budgetMs / 1000)}秒）を過ぎたため、${attempt + 1}回目は試しません`);
+      break;
+    }
+    attempts = attempt + 1;
+
+    let text;
+    try {
+      text = await generate(client, topic, existing, attempt, previous, call());
+    } catch (err) {
+      log.warn(`生成に失敗しました（${attempt + 1}回目）: ${err.message}`);
+      problems.push({ attempt: attempt + 1, errors: [`生成に失敗しました: ${err.message}`] });
+      continue;
+    }
+
+    let candidate = null;
+    let errors;
+    try {
+      candidate = extractJson(text);
+      errors = validate(candidate, existing);
+    } catch {
+      errors = ['出力がJSONとして読み取れませんでした。JSONだけを返してください。'];
+    }
+
+    // 機械的な検証を通ったものだけ、事実確認にかける
+    if (errors.length === 0) {
+      const describe = (list) => list.map((u) => `「${u.sentence.trim().slice(0, 40)}」— ${u.reason}`);
+      try {
+        let unsupported = await factCheck(client, candidate, call());
+        // 裏づけが無いとされた文は、まず削ってみる（書き直させると別の推測が増える）。
+        // 削った記事も機械の検証と事実確認を通ったときだけ使う
+        if (unsupported.length > 0) {
+          const pruned = pruneSentences(candidate.body, unsupported.map((u) => u.sentence));
+          if (pruned) {
+            const prunedCandidate = { ...candidate, body: pruned.body };
+            const prunedErrors = validate(prunedCandidate, existing);
+            if (prunedErrors.length === 0) {
+              const again = await factCheck(client, prunedCandidate, call());
+              log.log(
+                `裏づけの無い${pruned.removed.length}文を削りました（${attempt + 1}回目）: ${pruned.removed.map((s) => `「${s.slice(0, 40)}」`).join(' ')}` +
+                  `→ もう一度の事実確認で指摘 ${again.length}件`,
+              );
+              removed.push(...pruned.removed);
+              candidate = prunedCandidate;
+              text = JSON.stringify(prunedCandidate, null, 2);
+              unsupported = again;
+            } else {
+              log.log(`裏づけの無い文を削ると検証に通らないため、書き直しに回します: ${prunedErrors.join(' / ')}`);
+            }
+          }
+        }
+        errors = describe(unsupported);
+      } catch (err) {
+        log.warn(`事実確認に失敗しました（${attempt + 1}回目）: ${err.message}`);
+        problems.push({ attempt: attempt + 1, errors: [`事実確認に失敗しました: ${err.message}`] });
+        continue;
+      }
+    }
+
+    if (errors.length === 0) {
+      article = candidate;
+      break;
+    }
+    log.warn(`検証に通りませんでした（${attempt + 1}回目）: ${errors.join(' / ')}`);
+    problems.push({ attempt: attempt + 1, errors });
+    lastCandidate = candidate ?? { unparsed: text.slice(0, 20000) };
+    if (text.trim()) previous = { text, errors };
+  }
+
+  if (!article) {
+    // 書けたが検査に通らなかった → draft（何も公開しない。原稿は実行の記録に残す）。一度も書けなかった（API の失敗など）→ failed
+    return {
+      status: lastCandidate ? 'draft' : 'failed',
+      reason: `${attempts}回試しましたが、公開できる記事になりませんでした。今日は投稿しません。`,
+      attempts,
+      problems,
+      removed,
+      ...(lastCandidate ? { article: lastCandidate } : {}),
+    };
+  }
+
+  const filename = `${date}-${slug}.md`;
+  const content = buildPostFile({ article, slug, date, topic });
+  const result = { slug, filename, title: article.title, attempts, problems, removed };
+
+  if (dryRun) return { status: 'dry-run', ...result, content };
+
+  const saved = await store.save({ date, slug, filename, content, title: article.title });
+  return { status: 'published', ...result, ...saved };
+}
+
+/* ───────────── 手元・GitHub Actions（legacy）から直接動かしたとき：content/blog に書く ───────────── */
+
+async function main() {
+  const result = await runDailyPost({
+    store: fileStore(),
+    facts: readFacts(),
+    dryRun: DRY_RUN,
+    // GitHub Actions のジョブは 10 分で切れる（npm ci・ビルドの分を残す）
+    budgetMs: 6 * 60 * 1000,
+  });
+
+  switch (result.status) {
+    case 'skipped':
+      console.log(result.reason);
+      return;
+    case 'dry-run':
+      console.log('--- DRY RUN ---');
+      console.log(result.filename);
+      console.log(result.content);
+      return;
+    case 'published':
+      console.log(`書き出しました: content/blog/${result.filename}`);
+      console.log(`タイトル: ${result.title}`);
+      return;
+    default:
+      console.error(result.reason);
+      process.exitCode = 1;
+  }
+}
+
+export { validate, pruneSentences };
+
+// 検証だけをテストから読み込めるよう、また Vercel の関数から読み込めるよう、直接実行されたときだけ記事を生成する
+const isMain = /[\\/]scripts[\\/]generate-blog-post\.mjs$/i.test(path.resolve(process.argv[1] ?? ''));
 if (isMain) {
   main().catch((err) => {
     console.error(err);
