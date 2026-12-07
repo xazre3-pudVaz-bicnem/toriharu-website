@@ -19,9 +19,10 @@
  * リポジトリのルートで動かす（npm run blog:generate）。
  * APIキーは環境変数 ANTHROPIC_API_KEY から読み込みます（ソースには絶対に書かない）。
  *
- *   ANTHROPIC_API_KEY … 必須
- *   ANTHROPIC_MODEL   … 既定 claude-haiku-4-5（コストを抑えるため Haiku）
- *   DRY_RUN=1         … ファイルを書かずに標準出力へ
+ *   ANTHROPIC_API_KEY      … 必須
+ *   ANTHROPIC_WRITER_MODEL … 書く・直す・事実確認のモデル。既定 claude-haiku-5-5（2026-12-07 夜まで claude-haiku-4-5）。
+ *                            ANTHROPIC_MODEL は 2026-12-07 夜から読まない（本番に古い変数が残っていても、新しいモデルに替わるように）
+ *   DRY_RUN=1              … ファイルを書かずに標準出力へ
  *
  * 生成された記事は content/blog/YYYY-MM-DD-slug.md に保存されます。
  */
@@ -44,8 +45,19 @@ export function readFacts() {
   return JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'verified-facts.json'), 'utf8'));
 }
 
-/** 書くモデル（題材を足す scripts/blog-topics.mjs は、2026-12-07 夜から別のモデル TOPICS_MODEL＝claude-haiku-5-5 で呼ぶ） */
-export const MODEL = process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-4-5';
+/**
+ * 書く・直す・事実確認のモデル（題材を足す scripts/blog-topics.mjs は別の TOPICS_MODEL）。
+ * 2026-12-07 夜：claude-haiku-4-5 → claude-haiku-5-5（依頼者「費用が無駄にかさんでるサイトは安く抑えて、なるべくクオリティを落とさずに」。
+ * 1M トークンあたり入力 $0.10・出力 $0.50 で Haiku 4.5（$1・$5）の10分の1。考える量 high・ストリーミング・max_tokens 64000。writerSettings・checkSettings）。
+ * 本番には前からの ANTHROPIC_MODEL（Sensitive。中身は読めない。12/7 の実行では既定の claude-haiku-4-5 で動いていた）が残っているので、
+ * それは読まずに ANTHROPIC_WRITER_MODEL で替えられるようにした（古い変数のせいで、新しいモデルに替わらないことがないように）
+ */
+export const MODEL = process.env.ANTHROPIC_WRITER_MODEL?.trim() || 'claude-haiku-5-5';
+/**
+ * 前のモデル（安全網）。新しいモデルへの要求が 400 invalid_request_error・404 not_found_error で受け付けられなかったときだけ、
+ * その1歩（書く・直す・事実確認）を、このモデルと前の形（temperature あり・max_tokens 16000・ストリーミングなし）で1度だけ呼び直す（callClaude）
+ */
+export const FALLBACK_MODEL = 'claude-haiku-4-5';
 const DRY_RUN = process.env.DRY_RUN === '1';
 
 /*
@@ -57,24 +69,65 @@ const acceptsTemperature = (model) => /^claude-(haiku-4-5|sonnet-4-[56]|opus-4-[
 
 /*
  * 考える量（output_config.effort）を受け付けるモデル（Haiku 5.5・Sonnet 4.6 以降・Opus 4.5 以降など）。
- * 書く・直す呼び出しだけ high にする（2026-12-07、依頼者「Haiku のまま、考える量と直す回数を増やす」。
- * Haiku 5.5 の既定は medium）。claude-haiku-4-5 は effort を受け付けない（送ると 400）ので、何も送らない。
- * 事実確認の呼び出しは、これまでどおり effort を送らない（確かめる厳しさを変えないため）。
+ * claude-haiku-4-5 は effort を受け付けない（送ると 400）ので、何も送らない。
+ * 書く・直す呼び出しは high（2026-12-07、依頼者「Haiku のまま、考える量と直す回数を増やす」。Haiku 5.5 の既定は medium）。
+ * 事実確認も high（2026-12-07 夜、Haiku 5.5 に移したとき。確かめを今より弱くしない）。
  */
 export const acceptsEffort = (model) => /^claude-(haiku-[5-9]|sonnet-(4-[6-9]|[5-9])|opus-(4-[5-9]|[5-9])|fable-|mythos-)/.test(model);
+/** 考える量を adaptive で決めるモデル（thinking: { type: 'adaptive' } を送る。Opus 4.5 は受け付けないので外す） */
+const acceptsAdaptive = (model) => /^claude-(haiku-[5-9]|sonnet-(4-[6-9]|[5-9])|opus-(4-[6-9]|[5-9])|fable-|mythos-)/.test(model);
 const WRITE_EFFORT = 'high';
+const CHECK_EFFORT = 'high';
+/**
+ * 考える量を受け付けるモデルの max_tokens（書く・直す・事実確認）。考える分も出力に数える（使った分だけの課金）。
+ * 64000 はストリーミングでないと SDK に止められるので、これらの呼び出しはストリーミングで呼ぶ（callClaude）
+ */
+const EFFORT_MAX_TOKENS = 64000;
 
 /**
- * 書く呼び出しの設定（max_tokens・temperature・考える量）。題材を足す呼び出し（scripts/blog-topics.mjs）は、題材のモデルが考える量を受け付けないときだけ同じものを使う。
- * 新しいモデルは考える分も出力に数えるので余裕を持たせる（使った分だけの課金）。考える量を high にするモデルでは 32000（2026-12-07）
+ * 書く・直す呼び出しの設定（max_tokens・temperature・考える量）。
+ * 考える量を受け付けるモデル（Haiku 5.5 など）：max_tokens 64000・thinking adaptive・effort high。temperature・top_p・top_k は送らない（400 になる）。
+ * それ以外（claude-haiku-4-5：前の形のまま）：max_tokens 16000・temperature 0.85（直しは 0.7）。
+ * 題材を足す呼び出し（scripts/blog-topics.mjs）は、題材のモデルが考える量を受け付けないときだけ、ここの前の形を使う
  */
 export function writerSettings(model, attempt = 0) {
-  const effort = acceptsEffort(model);
+  if (acceptsEffort(model)) {
+    return {
+      max_tokens: EFFORT_MAX_TOKENS,
+      ...(acceptsAdaptive(model) ? { thinking: { type: 'adaptive' } } : {}),
+      output_config: { effort: WRITE_EFFORT },
+    };
+  }
   return {
-    max_tokens: effort ? 32000 : 16000,
+    max_tokens: 16000,
     ...(acceptsTemperature(model) ? { temperature: attempt === 0 ? 0.85 : 0.7 } : {}),
-    ...(effort ? { output_config: { effort: WRITE_EFFORT } } : {}),
   };
+}
+
+/**
+ * 事実確認の呼び出しの設定（形は構造化出力。factCheck が output_config.format を足す）。
+ * 考える量を受け付けるモデル：max_tokens 64000・thinking adaptive・effort high。それ以外（前の形のまま）：max_tokens 16000 だけ
+ */
+export function checkSettings(model) {
+  if (acceptsEffort(model)) {
+    return {
+      max_tokens: EFFORT_MAX_TOKENS,
+      ...(acceptsAdaptive(model) ? { thinking: { type: 'adaptive' } } : {}),
+      output_config: { effort: CHECK_EFFORT },
+    };
+  }
+  // 新しいモデルは考える分も数えるので、2000 では最後まで終わらないことがあった（前の形）
+  return { max_tokens: 16000 };
+}
+
+/**
+ * system（店の事実の一覧を含む、1回の実行の中で変わらない部分）。考える量のあるモデル（Haiku 5.5 など）は、
+ * プロンプトキャッシュの印（cache_control）を付けた1つのブロックにする：直し（最大4回）・事実確認の2回目以降・2つ目の題材で、
+ * 同じ system を読み直す分が 1/10 の値段になる（Haiku 5.5 のキャッシュは 512 トークンから）。文面は変えない。
+ * 前のモデル（安全網の呼び直し）は前の形（文字列）のまま
+ */
+function systemFor(model, text) {
+  return acceptsEffort(model) ? [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] : text;
 }
 
 /**
@@ -83,7 +136,7 @@ export function writerSettings(model, attempt = 0) {
  */
 export const MAX_REVISIONS = 4;
 
-/** Claude API の1回の呼び出しの時間の上限（ミリ秒）。考える量 high でも収まるように（再試行は createClient で1回） */
+/** Claude API の応答が返り始めるまでの時間の上限（ミリ秒。再試行は createClient で1回）。ストリーミングの本文は deadline の signal で区切る */
 const CALL_TIMEOUT_MS = 180_000;
 
 /** まだ書いていない題材がこの数以下になったら、Actions に警告を出す */
@@ -654,12 +707,123 @@ function validate(article, existing) {
   return errors;
 }
 
+/* ───────────── Claude の呼び出し（書く・直す・事実確認で共通） ───────────── */
+
+/**
+ * 1M トークンあたりの値段（ドル。2026-12 時点。Haiku 5.5 はプロンプトが 100K トークン以下のときの値段。キャッシュの書き込みは5分の分）。
+ * 実行の記録の usage.costUsd（目安）にだけ使う
+ */
+const PRICES = {
+  'claude-haiku-5-5': { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 },
+  'claude-haiku-4-5': { input: 1, output: 5, cacheWrite: 1.25, cacheRead: 0.1 },
+};
+const USAGE_KEYS = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
+
+/**
+ * 1回の実行で Claude を呼んだ記録。実行の記録に usage（呼び出しごとのトークン・キャッシュ・目安の費用）と、
+ * 安全網が働いたときは modelFallback（{ step, from, to, status, message, times }）を入れる（summary）
+ */
+export function createMeter() {
+  const calls = [];
+  const fallbacks = [];
+  return {
+    calls,
+    fallbacks,
+    record(step, model, res, ms) {
+      const u = res?.usage ?? {};
+      calls.push({
+        step,
+        model,
+        stop: res?.stop_reason ?? null,
+        ...(res?.stop_details?.category ? { category: res.stop_details.category } : {}),
+        seconds: Math.round(ms / 100) / 10,
+        ...Object.fromEntries(USAGE_KEYS.map((k) => [k, u[k] ?? 0])),
+      });
+    },
+    fallback(event) {
+      fallbacks.push(event);
+    },
+    summary() {
+      if (calls.length === 0 && fallbacks.length === 0) return {};
+      const byModel = {};
+      let cost = 0;
+      let priced = true;
+      for (const c of calls) {
+        const m = (byModel[c.model] ??= { calls: 0, ...Object.fromEntries(USAGE_KEYS.map((k) => [k, 0])) });
+        m.calls += 1;
+        for (const k of USAGE_KEYS) m[k] += c[k];
+        const p = PRICES[c.model.replace(/-\d{8}$/, '')];
+        if (!p) {
+          priced = false;
+          continue;
+        }
+        cost +=
+          (c.input_tokens * p.input + c.output_tokens * p.output + c.cache_creation_input_tokens * p.cacheWrite + c.cache_read_input_tokens * p.cacheRead) / 1e6;
+      }
+      return {
+        usage: { calls: calls.length, byModel, ...(priced ? { costUsd: Math.round(cost * 1e5) / 1e5 } : {}), steps: calls },
+        ...(fallbacks.length ? { modelFallback: { ...fallbacks[0], times: fallbacks.length } } : {}),
+      };
+    },
+  };
+}
+
+/** 要求の形が受け付けられなかったか（HTTP 400 invalid_request_error・404 not_found_error）。429・5xx・時間切れ・打ち切りは違う */
+export function isRequestShapeError(err) {
+  const type = err?.type ?? err?.error?.error?.type ?? null;
+  if (err?.status === 400) return type === null || type === 'invalid_request_error';
+  if (err?.status === 404) return type === null || type === 'not_found_error';
+  return false;
+}
+
+/**
+ * Claude を1回呼ぶ（書く・直す・事実確認）。build(model) が要求の中身（model のほか）を作る。
+ * 考える量のあるモデル（Haiku 5.5 など）はストリーミングで呼び、最後のメッセージ（finalMessage）を使う。前のモデルは前と同じ messages.create。
+ * 安全網：model が FALLBACK_MODEL でなく、要求が 400 invalid_request_error・404 not_found_error で受け付けられなかったときだけ、
+ * 同じ1歩を FALLBACK_MODEL と前の形（build(FALLBACK_MODEL)）で1度だけ呼び直し、meter に残す（実行の記録の modelFallback）。
+ * 429・5xx・時間切れ（SDK の再試行に任せる）・refusal・max_tokens・検査の不合格では呼び直さない（その回の失敗になる）
+ */
+async function callClaude(client, { step, model, build, signal, meter }) {
+  const once = async (m) => {
+    const body = { model: m, ...build(m) };
+    const t0 = Date.now();
+    const res = acceptsEffort(m)
+      ? await client.messages.stream(body, { signal }).finalMessage()
+      : await client.messages.create(body, { signal });
+    meter?.record(step, m, res, Date.now() - t0);
+    return res;
+  };
+  try {
+    return await once(model);
+  } catch (err) {
+    if (model === FALLBACK_MODEL || !isRequestShapeError(err)) throw err;
+    const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+    meter?.fallback({ step, from: model, to: FALLBACK_MODEL, status: err.status, message, at: new Date().toISOString() });
+    return once(FALLBACK_MODEL);
+  }
+}
+
+/**
+ * 最後まで出た答え（stop_reason が end_turn）の本文。考える分のブロック（thinking）が先に来ることがあるので、text のブロックだけを読む。
+ * max_tokens（途中で切れた）・refusal（断られた。stop_details.category を添える）などは、その回の失敗にする（途中の文は使わない・保存しない）
+ */
+function finishedText(res, what) {
+  if (res?.stop_reason !== 'end_turn') {
+    const category = res?.stop_details?.category;
+    throw new Error(`${what}が最後まで出ませんでした（${res?.stop_reason ?? '不明'}${category ? `：${category}` : ''}）`);
+  }
+  return res.content
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+}
+
 /**
  * 記事を1本生成し、モデルの出力をそのまま返す。
  * 直しのときは、前回の出力と問題点を続けて渡し、その記事を直させる
  * （前回の記事を見せずに「直して」と頼むと、一から別の記事を書き、別の問題が出る）。
  */
-async function generate(client, topic, existing, attempt, previous, { model, facts, signal }) {
+async function generate(client, topic, existing, attempt, previous, { model, facts, signal, meter }) {
   const messages = [{ role: 'user', content: buildUserPrompt(topic, existing.map((p) => p.title)) }];
   if (previous) {
     messages.push(
@@ -679,23 +843,16 @@ async function generate(client, topic, existing, attempt, previous, { model, fac
     );
   }
 
-  const res = await client.messages.create(
-    {
-      model,
-      // max_tokens・temperature・考える量（writerSettings）
-      ...writerSettings(model, attempt),
-      system: buildSystemPrompt(facts),
-      messages,
-    },
-    { signal },
-  );
-
-  if (res.stop_reason === 'max_tokens') throw new Error('出力が max_tokens で途中で切れました');
-
-  return res.content
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('');
+  const system = buildSystemPrompt(facts);
+  const res = await callClaude(client, {
+    step: previous ? 'fix' : 'write',
+    model,
+    // max_tokens・考える量（Haiku 5.5）／temperature（前の形）は writerSettings。messages は最後が user（prefill なし）
+    build: (m) => ({ ...writerSettings(m, attempt), system: systemFor(m, system), messages }),
+    signal,
+    meter,
+  });
+  return finishedText(res, '記事');
 }
 
 /* ───────────── 事実確認 ───────────── */
@@ -747,26 +904,26 @@ const factCheckSchema = {
  * 店について書いた文が、事実の一覧で裏づけられるかを別の呼び出しで確かめる。
  * 正規表現では拾えない創作（「持ち帰りを見越してタレを調整している」など）を止めるため。
  */
-async function factCheck(client, article, { model, facts, signal }) {
-  const res = await client.messages.create(
-    {
-      model,
-      // 新しいモデルは考える分も数えるので、2000 では最後まで終わらないことがある
-      max_tokens: 16000,
-      system: buildFactCheckPrompt(facts),
-      messages: [{ role: 'user', content: `次の記事を確認してください。\n\n# ${article.title}\n\n${article.body}` }],
-      output_config: { format: { type: 'json_schema', schema: factCheckSchema } },
+async function factCheck(client, article, { model, facts, signal, meter }) {
+  const system = buildFactCheckPrompt(facts);
+  const messages = [{ role: 'user', content: `次の記事を確認してください。\n\n# ${article.title}\n\n${article.body}` }];
+  const res = await callClaude(client, {
+    step: 'factCheck',
+    model,
+    // max_tokens・考える量は checkSettings。答えの形は構造化出力（output_config.format）
+    build: (m) => {
+      const s = checkSettings(m);
+      return {
+        ...s,
+        system: systemFor(m, system),
+        messages,
+        output_config: { ...(s.output_config ?? {}), format: { type: 'json_schema', schema: factCheckSchema } },
+      };
     },
-    { signal },
-  );
-  if (res.stop_reason !== 'end_turn') {
-    throw new Error(`事実確認が最後まで終わりませんでした（${res.stop_reason}）`);
-  }
-  const text = res.content
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('');
-  return JSON.parse(text).unsupported;
+    signal,
+    meter,
+  });
+  return JSON.parse(finishedText(res, '事実確認')).unsupported;
 }
 
 /** 本文の中で、中身の無い見出し（次の見出しか本文の終わりがすぐ来る）の数 */
@@ -825,8 +982,9 @@ function pruneSentences(body, sentences) {
 /* ───────────── 1日1本の流れ（Vercel Cron と手元で共通） ───────────── */
 
 /**
- * Claude API のクライアント（キーが無ければ null）。1回の呼び出しは最長 CALL_TIMEOUT_MS、再試行は1回。
- * 時間の上限を明示するので、max_tokens 32000 の呼び出しでも SDK の「長い要求はストリーミングで」の止めに掛からない。
+ * Claude API のクライアント（キーが無ければ null）。応答が返り始めるまで最長 CALL_TIMEOUT_MS、再試行は1回（429・5xx など）。
+ * ストリーミングの呼び出し（考える量のあるモデル）は、返り始めたあとは CALL_TIMEOUT_MS では切れない（SDK は fetch の間だけを計る）。
+ * 呼び出しの長さは、実行の残り時間（deadline）の signal で区切る（writeTopic の call）。
  */
 export function createClient(apiKey = process.env.ANTHROPIC_API_KEY) {
   return apiKey ? new Anthropic({ apiKey, timeout: CALL_TIMEOUT_MS, maxRetries: 1 }) : null;
@@ -900,6 +1058,14 @@ export function canStartAnotherTopic(elapsedMs, longestMs, runBudgetMs) {
 }
 
 /**
+ * 次の直し（書く＋事実確認の1回）を始めてよいか：経過＋1.2×（いちばん長くかかった1回）が、実行の時間の枠（runBudgetMs）より短いときだけ。
+ * 2026-12-07 夜、考える量 high の Haiku 5.5 にしたとき（1回に1〜2分かかる）。終わらない直しを始めて、打ち切り（deadline）で払うだけにしない
+ */
+export function canStartAnotherRound(elapsedMs, longestRoundMs, runBudgetMs) {
+  return elapsedMs + 1.2 * longestRoundMs < runBudgetMs;
+}
+
+/**
  * 1日1本の流れ。Vercel Cron（app/api/cron/daily-post/route.ts。保存先は BlobStore）と、
  * このファイルを直接動かしたとき（保存先は fileStore＝content/blog）で同じ。
  *
@@ -912,11 +1078,12 @@ export function canStartAnotherTopic(elapsedMs, longestMs, runBudgetMs) {
  *      時間が足りれば別の題材で 3 をやり直す（1回の実行で最大 MAX_TOPIC_ATTEMPTS 題材）。通らなかった題材は記録する
  *      （store.recordTopicFailures。その日はもう選ばない）
  *
- * budgetMs：これを過ぎたら、新しい直しを始めない。runBudgetMs：次の題材を始めてよいかの枠（canStartAnotherTopic）。
+ * budgetMs：これを過ぎたら、新しい直しを始めない。runBudgetMs：次の題材・次の直しを始めてよいかの枠（canStartAnotherTopic・canStartAnotherRound）。
  * deadline（時刻）：これを過ぎたら、呼び出し中の Claude API も打ち切る。replenish：題材が1つも無いときに1回だけ呼ぶ（題材を足す）。
  * 返す形：{ status: published | skipped | failed | dry-run, reason, failureKind（checks＝検査に通らなかった・error・no-topic）,
- *          date, model, effort, topic, topicId, slug, title, filename, attempts, problems（試行ごとの指摘）, removed（削った文）,
- *          remainingTopics, topicAttempts（通らなかった題材ごとの原稿と指摘）, topicsTried, replenish, content（dry-run）, durationMs }
+ *          date, model, effort, checkEffort, topic, topicId, slug, title, filename, attempts, problems（試行ごとの指摘）, removed（削った文）,
+ *          remainingTopics, topicAttempts（通らなかった題材ごとの原稿と指摘）, topicsTried, replenish, content（dry-run）,
+ *          usage（Claude を呼んだ回数・トークン・キャッシュ・目安の費用 costUsd・呼び出しごとの steps）, modelFallback（安全網が働いたとき）, durationMs }
  */
 export async function runDailyPost({
   store,
@@ -936,10 +1103,13 @@ export async function runDailyPost({
   const started = Date.now();
   const date = todayJst(now);
   const effort = acceptsEffort(model) ? WRITE_EFFORT : null;
+  const checkEffort = acceptsEffort(model) ? CHECK_EFFORT : null;
+  // Claude を呼んだ記録（トークン・キャッシュ・目安の費用・安全網）。実行の記録の usage・modelFallback になる
+  const meter = createMeter();
   const run = {
-    store, facts, client, model, effort, date, dryRun, topicOffset, budgetMs, runBudgetMs, deadline, replenish, slot, log, started, about: {},
+    store, facts, client, model, effort, date, dryRun, topicOffset, budgetMs, runBudgetMs, deadline, replenish, slot, log, started, meter, about: {},
   };
-  const done = (r) => ({ date, model, effort, ...run.about, ...r, durationMs: Date.now() - started });
+  const done = (r) => ({ date, model, effort, checkEffort, ...run.about, ...r, ...meter.summary(), durationMs: Date.now() - started });
 
   if (!client) return done({ status: 'failed', reason: 'ANTHROPIC_API_KEY が設定されていません。' });
 
@@ -1080,16 +1250,17 @@ async function writePost(run) {
  * 返す形：published・dry-run（通った）／rejected（書けたが検査・事実確認に通らなかった。最後の原稿つき）／error（一度も書けなかった）
  */
 async function writeTopic(run, topic, existing) {
-  const { store, facts, client, model, effort, date, dryRun, budgetMs, deadline, log, started } = run;
+  const { store, facts, client, model, effort, date, dryRun, budgetMs, runBudgetMs, deadline, log, started, meter } = run;
   const slug = topicId(topic);
 
   log.log(`テーマ: ${topic.title}（${topic.category}／${topic.intent}${topic.source === 'auto' ? '／足した題材' : ''}）`);
-  log.log(`モデル: ${model}${effort ? `（書く・直す考える量: ${effort}）` : ''}`);
+  log.log(`モデル: ${model}${effort ? `（書く・直す・事実確認の考える量: ${effort}）` : ''}`);
 
-  // 呼び出しごとに渡すもの。deadline があれば、その時刻で Claude API の呼び出しを打ち切る
+  // 呼び出しごとに渡すもの。deadline があれば、その時刻で Claude API の呼び出しを打ち切る（1回の呼び出しの上限＝実行の残り時間）
   const call = () => ({
     model,
     facts,
+    meter,
     signal: Number.isFinite(deadline) ? AbortSignal.timeout(Math.max(1000, deadline - Date.now())) : undefined,
   });
 
@@ -1099,11 +1270,20 @@ async function writeTopic(run, topic, existing) {
   let attempts = 0;
   const problems = [];
   const removed = [];
+  // いちばん長くかかった1回（書く＋事実確認）。次の直しを始めてよいかに使う（canStartAnotherRound）
+  let longestRound = 0;
+  let roundStarted = null;
   for (let attempt = 0; attempt <= MAX_REVISIONS; attempt += 1) {
+    if (roundStarted !== null) longestRound = Math.max(longestRound, Date.now() - roundStarted);
     if (attempt > 0 && Date.now() - started > budgetMs) {
       log.warn(`時間の上限（${Math.round(budgetMs / 1000)}秒）を過ぎたため、${attempt + 1}回目は試しません`);
       break;
     }
+    if (attempt > 0 && !canStartAnotherRound(Date.now() - started, longestRound, runBudgetMs)) {
+      log.warn(`残りの時間では${attempt + 1}回目が終わらない見込みのため、試しません（いちばん長かった1回：${Math.round(longestRound / 1000)}秒）`);
+      break;
+    }
+    roundStarted = Date.now();
     attempts = attempt + 1;
 
     let text;

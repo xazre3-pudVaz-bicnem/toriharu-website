@@ -52,8 +52,8 @@ jobs:
       - name: 記事を生成
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # 未設定なら claude-haiku-4-5 が使われます
-          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+          # 未設定なら claude-haiku-5-5 が使われます（2026-12-07 夜から。ANTHROPIC_MODEL はもう読まない）
+          ANTHROPIC_WRITER_MODEL: ${{ vars.ANTHROPIC_WRITER_MODEL }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
         run: node scripts/generate-blog-post.mjs
 

@@ -13,6 +13,9 @@
  * 題材が尽きたらその場で足して公開・用意した題材が先）
  * 2026-12-07 夜から：季節の題材は期間の外の日に選ばない（retired にしない・季節が来ればまた選ぶ）・Claude が出した期間の確かめ・
  * 題材の呼び出しは考える量 medium・出力が上限（max_tokens）で止まったら途中の答えは使わず、候補を半分にして1度だけ頼み直す
+ * 2026-12-07 夜（2）：書く・直す・事実確認を Haiku 5.5 に（要求の形そのもの：考える量 high・adaptive・max_tokens 64000・ストリーミング・
+ * temperature なし・system のキャッシュの印）・考える分のブロックが先の答え・max_tokens と refusal はその回の失敗（公開しない）・
+ * 安全網（400・404 のときだけ前のモデルと前の形で1度だけ呼び直し、記録に modelFallback）・実行の記録の usage（トークン・キャッシュ・費用）
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -48,12 +51,18 @@ import {
 } from './blog-topics.mjs';
 import {
   AUTO_TOPIC_MAX_FAILURES,
+  FALLBACK_MODEL,
   MAX_REVISIONS,
   MAX_TOPIC_ATTEMPTS,
+  MODEL,
   acceptsEffort,
   buildPostFile,
+  canStartAnotherRound,
   canStartAnotherTopic,
+  checkSettings,
   countUnusedTopics,
+  isRequestShapeError,
+  writerSettings,
   fileStore,
   inSeason,
   parsePostMeta,
@@ -129,21 +138,68 @@ function articleFromPrompt(prompt, { title, extra = '' } = {}) {
   };
 }
 
+/** SDK の APIError と同じ形の失敗（status・type・error の本文） */
+function apiError(status, type) {
+  return Object.assign(new Error(`${status} {"type":"error","error":{"type":"${type}","message":"試験用"}}`), {
+    status,
+    type,
+    error: { type: 'error', error: { type, message: '試験用' } },
+  });
+}
+
 /**
  * 偽の Claude クライアント。呼び出しを記録する。
  * write(prompt, n)：書く呼び出しへの返事（記事のオブジェクト）。check(article)：事実確認の返事（unsupported の配列）。
  * fail：常に投げる（API の失敗）。
  * topics(params, n)：題材を足す呼び出しへの返事（候補の配列）。topicsFail：題材を足す呼び出しだけ投げる。
  * topicsStop(n)：題材を足す n 回目の呼び出しの stop_reason（max_tokens のときは、答えの JSON を途中で切って返す）
+ * writeStop(n)・checkStop(n)：書く・事実確認の n 回目の stop_reason（max_tokens・refusal でも、最後まで書いた答えを返す＝それでも使わないことを確かめる）
+ * reject(params, { kind, streamed })：投げる失敗（apiError など）を返すと、その呼び出しで投げる（kind：write・check・topics）
+ * ストリーミングの答え（Haiku 5.5 など）は、考える分のブロック（中身は空）が先頭に来る。usage は system のキャッシュの印を見て、
+ * 同じ system の2回目からを cache_read に数える
  */
-function fakeClient({ write, check = () => [], fail = false, topics: topicReply = () => [], topicsFail = false, topicsStop = () => 'end_turn' } = {}) {
+function fakeClient({
+  write,
+  check = () => [],
+  fail = false,
+  topics: topicReply = () => [],
+  topicsFail = false,
+  topicsStop = () => 'end_turn',
+  writeStop = () => 'end_turn',
+  checkStop = () => 'end_turn',
+  reject = () => null,
+} = {}) {
   const calls = [];
   let writes = 0;
+  let checks = 0;
   let topicCalls = 0;
+  const cached = new Set();
+  const usageFor = (params) => {
+    const sys = Array.isArray(params.system) ? params.system : null;
+    const marked = sys?.at(-1)?.cache_control?.type === 'ephemeral';
+    const key = sys ? sys.map((b) => b.text).join('') : null;
+    const hit = marked && cached.has(key);
+    if (marked) cached.add(key);
+    return {
+      input_tokens: marked ? 800 : 4800,
+      output_tokens: 2000,
+      cache_creation_input_tokens: marked && !hit ? 4000 : 0,
+      cache_read_input_tokens: hit ? 4000 : 0,
+    };
+  };
+  const finished = (stop, streamed, text, usage) => ({
+    stop_reason: stop,
+    ...(stop === 'refusal' ? { stop_details: { type: 'refusal', category: 'general_harms' } } : {}),
+    usage,
+    content: [...(streamed ? [{ type: 'thinking', thinking: '', signature: 'test' }] : []), { type: 'text', text }],
+  });
   async function create(params, opts, streamed) {
     calls.push({ params, opts, streamed });
     if (fail) throw new Error('API の試験用の失敗');
-    if (params.output_config?.format?.schema?.properties?.topics) {
+    const kind = params.output_config?.format?.schema?.properties?.topics ? 'topics' : params.output_config?.format ? 'check' : 'write';
+    const rejected = reject(params, { kind, streamed });
+    if (rejected) throw rejected;
+    if (kind === 'topics') {
       topicCalls += 1;
       if (topicsFail) throw new Error('題材の API の試験用の失敗');
       const stop = topicsStop(topicCalls);
@@ -158,13 +214,14 @@ function fakeClient({ write, check = () => [], fail = false, topics: topicReply 
         ],
       };
     }
-    if (params.output_config?.format) {
-      return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ unsupported: check(params) }) }] };
+    if (kind === 'check') {
+      checks += 1;
+      return finished(checkStop(checks, params), streamed, JSON.stringify({ unsupported: check(params) }), usageFor(params));
     }
     writes += 1;
     const prompt = params.messages[0].content;
     const article = write ? write(prompt, writes, params) : articleFromPrompt(prompt);
-    return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(article) }] };
+    return finished(writeStop(writes, params), streamed, JSON.stringify(article), usageFor(params));
   }
   return {
     calls,
@@ -173,7 +230,7 @@ function fakeClient({ write, check = () => [], fail = false, topics: topicReply 
     },
     messages: {
       create: (params, opts) => create(params, opts, false),
-      // ストリーミング（題材を足す呼び出し）。SDK の MessageStream と同じく、finalMessage() で最後のメッセージを返す
+      // ストリーミング（Haiku 5.5 などの呼び出し）。SDK の MessageStream と同じく、finalMessage() で最後のメッセージを返す
       stream: (params, opts) => ({ finalMessage: () => create(params, opts, true) }),
     },
   };
@@ -187,8 +244,8 @@ function setup({ extraLocal = [], ops = memoryBlobOps() } = {}) {
   return { dir, ops, store };
 }
 
-const run = (store, client, more = {}) =>
-  runDailyPost({ store, facts, client, model: 'claude-haiku-4-5', now: NOW, log: quiet, ...more });
+// モデルは本番と同じ既定（MODEL＝claude-haiku-5-5）。前のモデルの形を確かめる試験だけ model を渡す
+const run = (store, client, more = {}) => runDailyPost({ store, facts, client, now: NOW, log: quiet, ...more });
 
 const results = [];
 async function test(name, fn) {
@@ -428,25 +485,65 @@ await test('deadline は呼び出しに打ち切りの signal を渡す', async 
   assert.ok(client2.calls.every((c) => c.opts?.signal === undefined));
 });
 
-await test('モデルごとの設定：Haiku 4.5 は effort なし・Haiku 5.5 などは書く呼び出しだけ effort high', async () => {
-  const c1 = fakeClient();
-  await run(setup().store, c1, { model: 'claude-haiku-4-5-20251001' });
-  const [w1, f1] = c1.calls.map((c) => c.params);
-  assert.equal(w1.output_config, undefined);
-  assert.equal(w1.max_tokens, 16000);
-  assert.equal(w1.temperature, 0.85);
-  assert.equal(f1.output_config.effort, undefined);
-
-  const c2 = fakeClient();
-  const r2 = await run(setup().store, c2, { model: 'claude-haiku-5-5' });
-  assert.equal(r2.effort, 'high');
-  const [w2, f2] = c2.calls.map((c) => c.params);
-  assert.equal(w2.output_config.effort, 'high');
-  assert.equal(w2.max_tokens, 32000);
-  assert.equal(w2.temperature, undefined);
-  assert.equal(f2.output_config.effort, undefined, '事実確認の考える量は変えない');
-  assert.ok(f2.output_config.format);
-  assert.equal(f2.max_tokens, 16000);
+await test('書く・事実確認は Haiku 5.5：考える量 high・adaptive・max_tokens 64000・ストリーミング・temperature なし・system にキャッシュの印・考える分が先の答えも読める・usage', async () => {
+  assert.equal(MODEL, 'claude-haiku-5-5');
+  assert.equal(FALLBACK_MODEL, 'claude-haiku-4-5');
+  const { store } = setup();
+  // 事実確認の1回目で1文の指摘 → 削って確かめ直す：書く1回・事実確認2回（同じ system の2回目はキャッシュから）
+  let n = 0;
+  const client = fakeClient({
+    check: () => (++n === 1 ? [{ sentence: '家で食べるときは、買ってきたものを無理に作り変えないのがよいでしょう', reason: '試験' }] : []),
+  });
+  const r = await run(store, client);
+  assert.equal(r.status, 'published', r.reason);
+  assert.equal(r.model, 'claude-haiku-5-5');
+  assert.equal(r.effort, 'high');
+  assert.equal(r.checkEffort, 'high');
+  assert.equal(client.calls.length, 3);
+  assert.ok(client.calls.every((c) => c.streamed), 'ストリーミングで呼ぶ（max_tokens 64000）');
+  const [w, ...checks] = client.calls.map((c) => c.params);
+  // 書く：要求の形そのもの
+  assert.deepEqual(Object.keys(w).sort(), ['max_tokens', 'messages', 'model', 'output_config', 'system', 'thinking']);
+  assert.equal(w.model, 'claude-haiku-5-5');
+  assert.equal(w.max_tokens, 64000);
+  assert.deepEqual(w.thinking, { type: 'adaptive' });
+  assert.deepEqual(w.output_config, { effort: 'high' });
+  assert.equal(w.system.length, 1);
+  assert.equal(w.system[0].type, 'text');
+  assert.deepEqual(w.system[0].cache_control, { type: 'ephemeral' });
+  assert.match(w.system[0].text, /店について/);
+  assert.equal(w.messages.at(-1).role, 'user', '最後は user（prefill なし）');
+  // 事実確認：同じモデル・考える量 high・構造化出力
+  for (const f of checks) {
+    assert.deepEqual(Object.keys(f).sort(), ['max_tokens', 'messages', 'model', 'output_config', 'system', 'thinking']);
+    assert.equal(f.model, 'claude-haiku-5-5');
+    assert.equal(f.max_tokens, 64000);
+    assert.deepEqual(f.thinking, { type: 'adaptive' });
+    assert.equal(f.output_config.effort, 'high');
+    assert.equal(f.output_config.format.type, 'json_schema');
+    assert.deepEqual(f.system[0].cache_control, { type: 'ephemeral' });
+    assert.equal(f.messages.at(-1).role, 'user');
+  }
+  // Haiku 5.5 で 400 になるものは送らない
+  for (const c of client.calls) {
+    const body = JSON.stringify(c.params);
+    for (const k of ['temperature', 'top_p', 'top_k', 'budget_tokens', 'fallbacks']) assert.ok(!body.includes(`"${k}"`), k);
+  }
+  // 実行の記録の usage（呼び出しごと・モデルごと・目安の費用）
+  assert.equal(r.usage.calls, 3);
+  assert.deepEqual(r.usage.steps.map((s) => [s.step, s.model, s.stop]), [
+    ['write', 'claude-haiku-5-5', 'end_turn'],
+    ['factCheck', 'claude-haiku-5-5', 'end_turn'],
+    ['factCheck', 'claude-haiku-5-5', 'end_turn'],
+  ]);
+  assert.equal(r.usage.steps[0].cache_creation_input_tokens, 4000);
+  assert.equal(r.usage.steps[1].cache_creation_input_tokens, 4000);
+  assert.equal(r.usage.steps[2].cache_read_input_tokens, 4000, '事実確認の2回目は system をキャッシュから読む');
+  const u = r.usage.byModel['claude-haiku-5-5'];
+  assert.deepEqual(u, { calls: 3, input_tokens: 2400, output_tokens: 6000, cache_creation_input_tokens: 8000, cache_read_input_tokens: 4000 });
+  // $0.10・$0.50・書き込み $0.125・読み $0.01（1M トークンあたり）
+  assert.equal(r.usage.costUsd, Math.round(((2400 * 0.1 + 6000 * 0.5 + 8000 * 0.125 + 4000 * 0.01) / 1e6) * 1e5) / 1e5);
+  assert.equal(r.modelFallback, undefined);
 
   for (const m of ['claude-haiku-5-5', 'claude-sonnet-4-6', 'claude-sonnet-5-5', 'claude-opus-4-5', 'claude-opus-5-5']) {
     assert.ok(acceptsEffort(m), m);
@@ -454,6 +551,185 @@ await test('モデルごとの設定：Haiku 4.5 は effort なし・Haiku 5.5 �
   for (const m of ['claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-sonnet-4-5', 'claude-opus-4-1']) {
     assert.ok(!acceptsEffort(m), m);
   }
+});
+
+await test('前のモデル（claude-haiku-4-5）の要求は前の形のまま：temperature 0.85／直し 0.7・max_tokens 16000・ストリーミングなし・system は文字列', async () => {
+  const client = fakeClient({ write: (prompt, k) => articleFromPrompt(prompt, { extra: k === 1 ? '絶品の香りです。' : '' }) });
+  const r = await run(setup().store, client, { model: 'claude-haiku-4-5' });
+  assert.equal(r.status, 'published', r.reason);
+  assert.equal(r.effort, null);
+  assert.equal(r.checkEffort, null);
+  assert.equal(client.calls.length, 3);
+  assert.ok(client.calls.every((c) => !c.streamed));
+  const [w1, w2, f] = client.calls.map((c) => c.params);
+  assert.deepEqual(Object.keys(w1).sort(), ['max_tokens', 'messages', 'model', 'system', 'temperature']);
+  assert.equal(w1.max_tokens, 16000);
+  assert.equal(w1.temperature, 0.85);
+  assert.equal(typeof w1.system, 'string');
+  assert.equal(w2.temperature, 0.7, '直しは 0.7');
+  assert.equal(w2.messages.length, 3);
+  assert.deepEqual(Object.keys(f).sort(), ['max_tokens', 'messages', 'model', 'output_config', 'system']);
+  assert.equal(f.max_tokens, 16000);
+  assert.deepEqual(Object.keys(f.output_config), ['format']);
+  assert.equal(typeof f.system, 'string');
+  assert.deepEqual(r.usage.steps.map((s) => s.step), ['write', 'fix', 'factCheck']);
+  assert.equal(r.usage.byModel['claude-haiku-4-5'].calls, 3);
+  // 設定の関数（題材を足す呼び出しも、題材のモデルが考える量を受け付けないときは writerSettings の前の形を使う）
+  assert.deepEqual(writerSettings('claude-haiku-4-5', 0), { max_tokens: 16000, temperature: 0.85 });
+  assert.deepEqual(writerSettings('claude-haiku-4-5', 1), { max_tokens: 16000, temperature: 0.7 });
+  assert.deepEqual(writerSettings('claude-haiku-5-5', 2), { max_tokens: 64000, thinking: { type: 'adaptive' }, output_config: { effort: 'high' } });
+  assert.deepEqual(checkSettings('claude-haiku-4-5'), { max_tokens: 16000 });
+  assert.deepEqual(checkSettings('claude-haiku-5-5'), { max_tokens: 64000, thinking: { type: 'adaptive' }, output_config: { effort: 'high' } });
+  assert.deepEqual(writerSettings('claude-opus-4-5'), { max_tokens: 64000, output_config: { effort: 'high' } }, 'Opus 4.5 には adaptive を送らない');
+});
+
+await test('max_tokens・refusal は、その回の失敗（最後まで書いた形の答えでも使わない・公開しない・前のモデルに替えない）', async () => {
+  const posts = (ops) => [...ops.files.keys()].filter((k) => k.startsWith('blog/posts/'));
+  // 書く呼び出しがいつも max_tokens：何も公開しない（API の失敗と同じく、別の題材は試さない）
+  {
+    const { store, ops } = setup();
+    const client = fakeClient({ writeStop: () => 'max_tokens' });
+    const r = await run(store, client);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.failureKind, 'error');
+    assert.equal(r.attempts, 1 + MAX_REVISIONS);
+    assert.ok(r.problems.every((p) => p.errors.some((e) => /max_tokens/.test(e))));
+    assert.equal(posts(ops).length, 0);
+    assert.ok(client.calls.every((c) => c.params.model === 'claude-haiku-5-5'));
+    assert.equal(r.modelFallback, undefined);
+  }
+  // 1回目だけ max_tokens：その答えは使わず（前の原稿としても渡さない）、2回目で書けて公開
+  {
+    const { store } = setup();
+    const client = fakeClient({ writeStop: (k) => (k === 1 ? 'max_tokens' : 'end_turn') });
+    const r = await run(store, client);
+    assert.equal(r.status, 'published', r.reason);
+    assert.equal(r.attempts, 2);
+    assert.match(r.problems[0].errors[0], /max_tokens/);
+    assert.equal(client.calls[1].params.messages.length, 1);
+    assert.deepEqual(r.usage.steps.map((s) => [s.step, s.stop]), [['write', 'max_tokens'], ['write', 'end_turn'], ['factCheck', 'end_turn']]);
+  }
+  // 事実確認が refusal：その回は通らない（category を記録）→ 何も公開しない
+  {
+    const { store, ops } = setup();
+    const client = fakeClient({ checkStop: () => 'refusal' });
+    const r = await run(store, client);
+    assert.equal(r.status, 'failed');
+    assert.ok(r.problems.every((p) => p.errors.some((e) => /refusal：general_harms/.test(e))));
+    assert.equal(posts(ops).length, 0);
+    assert.ok(r.usage.steps.some((s) => s.stop === 'refusal' && s.category === 'general_harms'));
+    assert.ok(client.calls.every((c) => c.params.model === 'claude-haiku-5-5'));
+  }
+  // 書く呼び出しが refusal
+  {
+    const { store, ops } = setup();
+    const r = await run(store, fakeClient({ writeStop: () => 'refusal' }));
+    assert.equal(r.status, 'failed');
+    assert.match(r.problems[0].errors[0], /refusal：general_harms/);
+    assert.equal(posts(ops).length, 0);
+  }
+});
+
+await test('安全網：新しいモデルが 400 invalid_request_error・404 not_found_error のときだけ、その1歩を前のモデルと前の形で1度だけ呼び直す（modelFallback）', async () => {
+  // 書く・事実確認とも 400 → どちらも claude-haiku-4-5 の前の形で呼び直して公開
+  {
+    const { store, ops } = setup();
+    const client = fakeClient({ reject: (p) => (p.model === 'claude-haiku-5-5' ? apiError(400, 'invalid_request_error') : null) });
+    const r = await run(store, client);
+    assert.equal(r.status, 'published', r.reason);
+    assert.ok(ops.files.has(postPath(DATE, r.slug)));
+    assert.deepEqual(
+      client.calls.map((c) => [c.params.model, c.streamed]),
+      [
+        ['claude-haiku-5-5', true],
+        ['claude-haiku-4-5', false],
+        ['claude-haiku-5-5', true],
+        ['claude-haiku-4-5', false],
+      ],
+    );
+    const w = client.calls[1].params;
+    assert.deepEqual(Object.keys(w).sort(), ['max_tokens', 'messages', 'model', 'system', 'temperature']);
+    assert.equal(w.max_tokens, 16000);
+    assert.equal(w.temperature, 0.85);
+    assert.equal(typeof w.system, 'string');
+    assert.equal(w.system, client.calls[0].params.system[0].text, 'system の文面は同じ');
+    assert.deepEqual(w.messages, client.calls[0].params.messages);
+    const f = client.calls[3].params;
+    assert.deepEqual(Object.keys(f).sort(), ['max_tokens', 'messages', 'model', 'output_config', 'system']);
+    assert.deepEqual(Object.keys(f.output_config), ['format']);
+    assert.equal(f.max_tokens, 16000);
+    const { at, ...fb } = r.modelFallback;
+    assert.ok(at);
+    assert.deepEqual(
+      { ...fb, message: undefined },
+      { step: 'write', from: 'claude-haiku-5-5', to: 'claude-haiku-4-5', status: 400, message: undefined, times: 2 },
+    );
+    assert.match(fb.message, /invalid_request_error/);
+    assert.equal(r.usage.byModel['claude-haiku-4-5'].calls, 2);
+    assert.equal(r.usage.byModel['claude-haiku-5-5'], undefined, '受け付けられなかった呼び出しは usage に数えない（課金なし）');
+  }
+  // 事実確認だけ 404 → 事実確認だけ前のモデル
+  {
+    const { store } = setup();
+    const client = fakeClient({
+      reject: (p, { kind }) => (kind === 'check' && p.model === 'claude-haiku-5-5' ? apiError(404, 'not_found_error') : null),
+    });
+    const r = await run(store, client);
+    assert.equal(r.status, 'published', r.reason);
+    assert.deepEqual(client.calls.map((c) => c.params.model), ['claude-haiku-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5']);
+    assert.deepEqual([r.modelFallback.step, r.modelFallback.status, r.modelFallback.times], ['factCheck', 404, 1]);
+  }
+  // 429・5xx・打ち切り・認証の失敗では呼び直さない（SDK の再試行・予備の回に任せる）
+  for (const err of [apiError(429, 'rate_limit_error'), apiError(500, 'api_error'), apiError(529, 'overloaded_error'), apiError(401, 'authentication_error'), new Error('Request was aborted.')]) {
+    const { store } = setup();
+    const client = fakeClient({ reject: (p) => (p.model === 'claude-haiku-5-5' ? err : null) });
+    const r = await run(store, client);
+    assert.equal(r.status, 'failed');
+    assert.ok(client.calls.every((c) => c.params.model === 'claude-haiku-5-5'), String(err.status ?? err.message));
+    assert.equal(r.modelFallback, undefined);
+  }
+  // 検査に通らない（中身の失敗）でも呼び直さない
+  {
+    const client = fakeClient({ write: (prompt) => articleFromPrompt(prompt, { extra: '絶品の香りです。' }) });
+    const r = await run(setup().store, client);
+    assert.equal(r.status, 'failed');
+    assert.ok(client.calls.every((c) => c.params.model === 'claude-haiku-5-5'));
+    assert.equal(r.modelFallback, undefined);
+  }
+  // 前のモデルでも受け付けられなければ、その回の失敗（記録は残る・何も公開しない）
+  {
+    const { store, ops } = setup();
+    const r = await run(store, fakeClient({ reject: () => apiError(400, 'invalid_request_error') }));
+    assert.equal(r.status, 'failed');
+    assert.equal(r.failureKind, 'error');
+    assert.equal(r.modelFallback.times, 1 + MAX_REVISIONS);
+    assert.equal([...ops.files.keys()].filter((k) => k.startsWith('blog/posts/')).length, 0);
+  }
+  // 前のモデルを直接使うとき（ANTHROPIC_WRITER_MODEL＝claude-haiku-4-5）は呼び直さない
+  {
+    const client = fakeClient({ reject: () => apiError(400, 'invalid_request_error') });
+    const r = await run(setup().store, client, { model: 'claude-haiku-4-5' });
+    assert.equal(r.status, 'failed');
+    assert.equal(client.calls.length, 1 + MAX_REVISIONS);
+    assert.equal(r.modelFallback, undefined);
+  }
+  assert.ok(isRequestShapeError(apiError(400, 'invalid_request_error')));
+  assert.ok(isRequestShapeError(apiError(404, 'not_found_error')));
+  assert.ok(!isRequestShapeError(apiError(429, 'rate_limit_error')));
+  assert.ok(!isRequestShapeError(apiError(500, 'api_error')));
+  assert.ok(!isRequestShapeError(new Error('Request was aborted.')));
+});
+
+await test('次の直しを始めてよいか：経過＋1.2×いちばん長い1回 < 枠（枠を越える直しは始めない）', async () => {
+  assert.equal(canStartAnotherRound(0, 0, 600_000), true);
+  assert.equal(canStartAnotherRound(300_000, 200_000, 600_000), true); // 300＋240＝540
+  assert.equal(canStartAnotherRound(400_000, 200_000, 600_000), false); // 400＋240＝640
+  // 枠が 0 のときは1回目だけ（2回目の直しも、2つ目の題材も始めない）
+  const client = fakeClient({ write: (prompt) => articleFromPrompt(prompt, { extra: '絶品の香りです。' }) });
+  const r = await run(setup().store, client, { runBudgetMs: 0 });
+  assert.equal(r.status, 'failed');
+  assert.equal(r.attempts, 1);
+  assert.equal(r.topicsTried, 1);
 });
 
 await test('題材：offset 0 はもとの選び方（その日に季節の期間の外の題材を除く）と同じ・offset 1 は別の題材', () => {
@@ -872,10 +1148,10 @@ await test('題材が尽きたら、記事の回の中で1回だけ足し、足�
   assert.equal(r.replenish.status, 'added');
   assert.equal(r.replenish.added, GOOD_TOPICS.length);
   assert.equal(client.topicCalls, 1);
-  // 題材を出させるのは Haiku 5.5（ストリーミング）、記事を書く・事実確認は Haiku 4.5 のまま
+  // 題材を出させるのは Haiku 5.5（effort medium）、記事を書く・事実確認も Haiku 5.5（effort high。2026-12-07 夜から）。どれもストリーミング
   const isTopicCall = (c) => Boolean(c.params.output_config?.format?.schema?.properties?.topics);
-  assert.ok(client.calls.filter(isTopicCall).every((c) => c.params.model === 'claude-haiku-5-5' && c.streamed));
-  assert.ok(client.calls.filter((c) => !isTopicCall(c)).every((c) => c.params.model === 'claude-haiku-4-5' && !c.streamed));
+  assert.ok(client.calls.filter(isTopicCall).every((c) => c.params.model === 'claude-haiku-5-5' && c.params.output_config.effort === 'medium' && c.streamed));
+  assert.ok(client.calls.filter((c) => !isTopicCall(c)).every((c) => c.params.model === 'claude-haiku-5-5' && c.params.output_config.effort === 'high' && c.streamed));
   const post = ops.files.get(postPath(DATE, r.slug)).body;
   const intent = parsePostMeta(post, `${DATE}-${r.slug}.md`).intent;
   assert.ok(GOOD_TOPICS.some((t) => t.intent === intent), '足した題材の検索語が前付けに入る');

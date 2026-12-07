@@ -13,7 +13,8 @@
  *
  * 足し方
  *   1. 書き手と同じクライアント（createClient）で、題材の生成だけのモデル TOPICS_MODEL（既定 claude-haiku-5-5・考える量 medium・
- *      ストリーミング・max_tokens 64000。topicSettings）に、12〜20 個の候補を JSON で出させる（記事を書くのは MODEL＝claude-haiku-4-5 のまま）
+ *      ストリーミング・max_tokens 64000。topicSettings）に、12〜20 個の候補を JSON で出させる
+ *      （記事を書くのは generate-blog-post.mjs の MODEL。2026-12-07 夜から claude-haiku-5-5・考える量 high）
  *      （構造化出力。渡すもの：店の事実の一覧＝data/verified-facts.json、書いてはいけないこと、これまでの題材（用意した題材＋足した題材）、
  *      公開した記事の題名・slug・検索語、最近検査に落ちた題材、サイトのページが受け持つ検索語、弾く表現、今日の日付と季節）。
  *      季節の行事の題材には、記事にしてよい期間（seasonFrom・seasonTo＝MM-DD）も出させる（期間の外の日には選ばない。generate-blog-post.mjs の inSeason）。
@@ -57,7 +58,7 @@ import {
 import { categoryLinks, topics } from './topics.mjs';
 
 /**
- * 題材を出させるモデル（記事を書くモデルとは別。記事は scripts/generate-blog-post.mjs の MODEL＝claude-haiku-4-5 のまま）。
+ * 題材を出させるモデル（記事を書くモデルとは別。記事は scripts/generate-blog-post.mjs の MODEL＝2026-12-07 夜から claude-haiku-5-5・考える量 high）。
  * 2026-12-07 夜：Haiku 4.5 の題材案は既存の記事の言い換えが多く（3回で104候補 → 通った23のうち20が言い換え）、
  * このままでは題材が尽きるため、題材の生成だけ Haiku 5.5 にした（依頼者の「Haiku のまま」の範囲）。
  * 考える量は medium：high の最初の本番の実行（19候補）で出力が 63,649／64,000 トークンと上限すれすれだった（考える分も出力に数える）。
