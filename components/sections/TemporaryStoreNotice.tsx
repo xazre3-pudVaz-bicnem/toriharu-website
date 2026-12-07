@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import Reveal from '@/components/ui/Reveal';
 import SectionLabel from '@/components/ui/SectionLabel';
+import TemporaryStoreMap from '@/components/sections/TemporaryStoreMap';
 import { shop } from '@/data/shop';
 import { temporaryStoreNotice } from '@/data/temporary-store';
 
@@ -32,7 +33,8 @@ export default function TemporaryStoreNotice({ placement = 'home' }: Props) {
       }`}
     >
       <div className="mx-auto grid max-w-[92rem] gap-10 border-y border-sumi/15 py-12 md:py-16 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] lg:gap-20">
-        <Reveal className="lg:sticky lg:top-28 lg:self-start">
+        {/* 左は「どこで」（住所と略図）。右の「いつ」より長くなるので、右の方を sticky にする */}
+        <Reveal>
           <SectionLabel en="NOTICE" className="text-tan" />
           <h2
             id={titleId}
@@ -50,9 +52,15 @@ export default function TemporaryStoreNotice({ placement = 'home' }: Props) {
               {notice.address}
             </dd>
           </dl>
+
+          <TemporaryStoreMap
+            currentStoreLabel={notice.currentStoreLabel}
+            address={notice.address}
+            className="mt-8 max-w-[30rem]"
+          />
         </Reveal>
 
-        <Reveal delay={120}>
+        <Reveal delay={120} className="lg:sticky lg:top-28 lg:self-start">
           <dl className="border-t border-sumi/15">
             {notice.steps.map((step) => (
               <div

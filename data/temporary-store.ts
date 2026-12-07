@@ -11,7 +11,8 @@ import { jpDate, jstEndOf, jstStartOf } from '@/lib/jst';
  *
  * ── 出る場所 ──────────────────────────────
  *  - すべてのページの最上部の細い帯（スクロールすると隠れる）
- *  - トップのお知らせ（ヒーローのすぐ下）と、店舗・アクセスの最初（#temporary-store）
+ *  - トップのお知らせ（ヒーローのすぐ下）と、店舗・アクセスの最初（#temporary-store）。
+ *    仮店舗の場所の略図付き（components/sections/TemporaryStoreMap.tsx。2026年12月7日に届いた案内図による）
  *  - 住所を載せているところの注記（店舗情報・フッター・スマホのメニュー）
  *  - よくあるご質問の先頭（FAQPage の構造化データにも同じ内容）
  *
@@ -93,6 +94,8 @@ export type TemporaryStoreNotice = {
   faq: { q: string; a: string };
   /** 本文の最後に添える文 */
   followUp: string[];
+  /** 略図（components/sections/TemporaryStoreMap.tsx）での今の店舗の呼び方 */
+  currentStoreLabel: string;
 };
 
 const ANCHOR = 'temporary-store';
@@ -100,6 +103,8 @@ const TITLE = '仮店舗での営業のお知らせ';
 const FAQ_Q = '仮店舗での営業について教えてください。';
 const ANNOUNCE = '営業再開の日にちは、このホームページまたはInstagramでお知らせいたします。';
 const APOLOGY = 'ご不便をおかけしますが、どうぞよろしくお願いいたします。';
+/** 年明けからの、略図での今の店舗の呼び方（年内は「現店舗」） */
+const PAST_STORE = 'これまでの店舗';
 
 /**
  * いま出すお知らせと、その文言。出さない時期なら null。
@@ -133,6 +138,7 @@ export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNoti
       short: '仮店舗で営業しています',
       faq: { q: FAQ_Q, a: summary },
       followUp: [],
+      currentStoreLabel: PAST_STORE,
     };
   }
 
@@ -176,6 +182,7 @@ export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNoti
             : `${soon !== null ? `${soon}に` : ''}${place}が完成しだい、そちらで営業を再開いたします。${ANNOUNCE}`),
       },
       followUp,
+      currentStoreLabel: '現店舗',
     };
   }
 
@@ -193,5 +200,6 @@ export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNoti
     short: date !== null ? `${date}から仮店舗で再開` : '仮店舗の完成までお休みします',
     faq: { q: FAQ_Q, a: `ただいまお休みをいただいています。${reopen}${date !== null ? '' : ANNOUNCE}` },
     followUp,
+    currentStoreLabel: PAST_STORE,
   };
 }
