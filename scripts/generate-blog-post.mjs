@@ -110,14 +110,18 @@ export function parsePostMeta(text, file) {
   return { file, slug: get('slug') || file.replace(/\.md$/, ''), title: get('title'), intent: get('intent') };
 }
 
-/** content/blog の記事（dir は試験用）。ファイル名（日付から始まる）の順 */
+/**
+ * content/blog の記事（dir は試験用）。ファイル名（日付から始まる）の順。
+ * turbopackIgnore：Next 16.4 の Turbopack は、dir のような変わるパスの読み書きを「プロジェクト全体を関数に入れる」と警告し、
+ * 実際に全体を入れてしまう。content/blog は next.config.ts の outputFileTracingIncludes で関数に入れてあるので、ここは追わせない
+ */
 export function readExistingPosts(dir = BLOG_DIR) {
-  if (!fs.existsSync(dir)) return [];
+  if (!fs.existsSync(/*turbopackIgnore: true*/ dir)) return [];
   return fs
-    .readdirSync(dir)
+    .readdirSync(/*turbopackIgnore: true*/ dir)
     .filter((f) => f.endsWith('.md'))
     .sort()
-    .map((f) => parsePostMeta(fs.readFileSync(path.join(dir, f), 'utf8'), f));
+    .map((f) => parsePostMeta(fs.readFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dir, f), 'utf8'), f));
 }
 
 /** バイグラムの Dice 係数。既存記事と似すぎたタイトルを弾く。 */
@@ -775,8 +779,9 @@ export function fileStore(dir = BLOG_DIR) {
       return readExistingPosts(dir);
     },
     async save({ filename, content }) {
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, filename), content, 'utf8');
+      // 手元・legacy だけで使う（Vercel の関数では使わない）。turbopackIgnore は readExistingPosts と同じ理由
+      fs.mkdirSync(/*turbopackIgnore: true*/ dir, { recursive: true });
+      fs.writeFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ dir, filename), content, 'utf8');
       return { location: `content/blog/${filename}` };
     },
     async release() {},
