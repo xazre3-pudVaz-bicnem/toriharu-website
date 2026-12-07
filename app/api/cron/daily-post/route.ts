@@ -150,19 +150,38 @@ export async function GET(req: Request) {
 
   const store = new BlobStore({ readLocal: () => readExistingPosts(), parseMeta: parsePostMeta });
   const date = todayJst();
+
+  // content/blog（Git の記事。いまは35本以上）が関数に入っているか。入っていないと、書いた題材を「まだ」とみなして
+  // 同じ題材でもう1本書いてしまう → 0本なら Claude を呼ぶ前に止める（next.config.ts の outputFileTracingIncludes を確かめる）
+  const gitPosts = readExistingPosts().length;
+  if (gitPosts === 0) {
+    const result: RunResult = {
+      status: 'failed',
+      reason: 'content/blog の記事が関数の中に見つかりません（next.config.ts の outputFileTracingIncludes）。同じ題材で書かないよう、実行しませんでした',
+      date,
+      gitPosts,
+    };
+    log.error(result.reason ?? '');
+    await recordRun(slot, 0, result, lines);
+    return Response.json({ ok: false, slot, ...result }, { status: 500 });
+  }
   // その日に公開できなかった回数だけ、題材を先へずらす（予備の回が、朝に落ちた題材をもう一度選ばないように。読めなければ 0）
   const topicOffset: number = await store.failedRunsToday(date).catch(() => 0);
 
-  const result = (await runDailyPost({
-    store,
-    facts,
-    client: createClient(),
-    dryRun,
-    topicOffset,
-    budgetMs: BUDGET_MS,
-    deadline: started + HARD_STOP_MS,
-    log,
-  })) as RunResult;
+  const result: RunResult = {
+    ...((await runDailyPost({
+      store,
+      facts,
+      client: createClient(),
+      dryRun,
+      topicOffset,
+      budgetMs: BUDGET_MS,
+      deadline: started + HARD_STOP_MS,
+      log,
+    })) as RunResult),
+    // 関数から見えた content/blog の記事の数（記事が関数に入っていることの確かめ）
+    gitPosts,
+  };
   console.log(JSON.stringify({ evt: 'blog.daily', slot, status: result.status, reason: result.reason, slug: result.slug }));
 
   let check: PageCheck | undefined;
