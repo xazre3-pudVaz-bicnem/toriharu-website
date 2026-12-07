@@ -12,9 +12,16 @@ import { BlobError, BlobNotFoundError, BlobPreconditionFailedError, del, get, he
  *   blog/posts/<YYYY-MM-DD>/<slug>.md   … 公開した記事。content/blog と同じ前付き Markdown
  *                                         （content/blog/<YYYY-MM-DD>-<slug>.md として、そのまま Git に移せる）。上書きしない
  *   blog/runs/<YYYY-MM-DD>/<HHmmss>-<回>-<結果>[-<題材>].json
- *                                       … 毎回の実行の記録（結果は published・skipped・draft・failed。
- *                                         draft＝検査・事実確認に通らなかった日で、最後の原稿と指摘を残す。題材は slug と同じ id）
+ *                                       … 毎回の実行の記録（結果は published・skipped・failed。題材は slug と同じ id。
+ *                                         2026-12-07 夕までは、検査・事実確認に通らなかった日を draft と記録していた＝公開しない・下書きとしても待たせない。
+ *                                         いまは failed で、通らなかった題材ごとの原稿と指摘を topicAttempts に残す）
  *   blog/locks/<YYYY-MM-DD>.json        … その日の実行の鍵（同時に2つ動かさない。終われば消す。15分より古い鍵は止まった実行の残り）
+ *
+ * 2026-12-07 夕から（題材が尽きないように・落ちた記事は別の題材で書き直す。scripts/blog-topics.mjs）
+ *   blog/state/topics-auto.json         … Claude が足した題材（{ version: 1, topics: [...] }。足すだけで消さない）
+ *   blog/state/topic-failures.json      … 検査に通らなかった題材（同じ日に同じ題材を試さない・足した題材は2回落ちたら使わない）
+ *   blog/locks/topics.json              … 題材を足す間の鍵（同時に2つ書かない。15分より古い鍵は止まった実行の残り）
+ *   blog/runs/<YYYY-MM-DD>/<HHmmss>-topics-<added|skipped|failed>.json … 題材を足した回の記録
  *
  * 環境変数：BLOB_READ_WRITE_TOKEN（ストアをプロジェクトにつなぐと Vercel が入れる）
  */
@@ -22,6 +29,13 @@ export const BLOB_TAG = 'blob-posts';
 export const POSTS_PREFIX = 'blog/posts/';
 export const RUNS_PREFIX = 'blog/runs/';
 export const LOCKS_PREFIX = 'blog/locks/';
+export const STATE_PREFIX = 'blog/state/';
+export const AUTO_TOPICS_PATH = `${STATE_PREFIX}topics-auto.json`;
+export const TOPIC_FAILURES_PATH = `${STATE_PREFIX}topic-failures.json`;
+export const TOPICS_LOCK_PATH = `${LOCKS_PREFIX}topics.json`;
+
+/** topic-failures.json に残す件数（古いものから捨てる） */
+const MAX_FAILURE_ENTRIES = 300;
 
 /** 鍵がこれより古ければ、止まった実行の残りとみなす（関数の上限 maxDuration 800 秒より長く） */
 export const LOCK_STALE_MS = 15 * 60 * 1000;
@@ -42,7 +56,7 @@ export function parseRunPath(p) {
   if (!p.startsWith(RUNS_PREFIX)) return null;
   const m = p
     .slice(RUNS_PREFIX.length)
-    .match(/^(\d{4}-\d{2}-\d{2})\/(\d{6})-([a-z]+)-(published|skipped|draft|failed)(?:-([a-z0-9-]+))?\.json$/);
+    .match(/^(\d{4}-\d{2}-\d{2})\/(\d{6})-([a-z]+)-(published|skipped|draft|failed|added)(?:-([a-z0-9-]+))?\.json$/);
   return m ? { date: m[1], time: m[2], slot: m[3], status: m[4], topicId: m[5] } : null;
 }
 
@@ -104,7 +118,8 @@ export function vercelBlobOps() {
           access,
           contentType,
           allowOverwrite: false,
-          ...(pathname.startsWith(LOCKS_PREFIX) ? { cacheControlMaxAge: 60 } : {}),
+          // 書き換えるもの（鍵・blog/state の状態）は CDN に長く置かない
+          ...(pathname.startsWith(LOCKS_PREFIX) || pathname.startsWith(STATE_PREFIX) ? { cacheControlMaxAge: 60 } : {}),
         });
         return 'created';
       } catch (e) {
@@ -196,6 +211,92 @@ export async function mapLimit(items, limit, fn) {
   return out;
 }
 
+/**
+ * 鍵を取る（その日の鍵 blog/locks/<日付>.json と、題材を足す鍵 blog/locks/topics.json で共通）。
+ * 「無いときだけ作る」。あれば、15分以内は実行中として取らない。15分より古い鍵（関数の上限で止まった実行の残り）は、
+ * ETag が同じときだけ書き換えて引き継ぐ（2つが同時に引き継がない）。
+ * @param {BlobOps} ops
+ * @param {string} p
+ * @param {string} runId
+ * @param {string} busyReason
+ * @returns {Promise<{ ok: true; ref: string; reused: boolean } | { ok: false; reason: string }>}
+ */
+export async function acquireBlobLock(ops, p, runId, busyReason = '実行中の鍵があります') {
+  const body = JSON.stringify({ runId, startedAt: new Date().toISOString() });
+  if ((await ops.create(p, body, 'application/json')) === 'created') return { ok: true, ref: p, reused: false };
+  const held = await ops.head(p);
+  if (!held) {
+    // ちょうど前の実行が終わって消した
+    if ((await ops.create(p, body, 'application/json')) === 'created') return { ok: true, ref: p, reused: false };
+    return { ok: false, reason: '同じ時刻に別の実行が始まったため、こちらは止めました' };
+  }
+  if (Date.now() - Date.parse(held.uploadedAt) < LOCK_STALE_MS) {
+    // 自分が置いた鍵が、送り直しで「すでにある」と返った場合は、自分の鍵
+    const raw = await ops.read(p, { fresh: true }).catch(() => null);
+    if (raw?.includes(runId)) return { ok: true, ref: p, reused: false };
+    return { ok: false, reason: busyReason };
+  }
+  if ((await ops.replace(p, body, 'application/json', held.etag)) === 'replaced') return { ok: true, ref: p, reused: true };
+  return { ok: false, reason: '同じ時刻に別の実行が始まったため、こちらは止めました' };
+}
+
+/** 鍵を消す（失敗しても止めない。15分たつと、次の実行が古い鍵として引き継ぐ） */
+export async function releaseBlobLock(ops, ref) {
+  if (typeof ref !== 'string' || !ref.startsWith(LOCKS_PREFIX)) return;
+  await ops
+    .remove(ref)
+    .catch((e) => console.warn('[blog] 鍵を消せませんでした（15分たつと、次の実行が古い鍵として引き継ぎます）', e));
+}
+
+/**
+ * blog/state の JSON を読む（CDN のキャッシュを通さない）。無ければ { data: null, etag: null }。
+ * 中身が壊れていれば投げる（読めないまま上書きして、足した題材を消さないため）
+ * @param {BlobOps} ops
+ * @param {string} p
+ */
+export async function readJsonState(ops, p) {
+  const head = await ops.head(p);
+  if (!head) return { data: null, etag: null };
+  const raw = await ops.read(p, { fresh: true });
+  if (raw === null) return { data: null, etag: null };
+  return { data: JSON.parse(raw), etag: head.etag };
+}
+
+/**
+ * blog/state の JSON を書き換える。update(いまの中身か null) → 新しい中身。ETag が変わっていたら（ほかの実行が先に書いた）、
+ * 読み直してもう一度（2回まで）。書けなければ投げる
+ * @param {BlobOps} ops
+ * @param {string} p
+ * @param {(current: any) => any} update
+ */
+export async function updateJsonState(ops, p, update) {
+  for (let i = 0; i < 2; i += 1) {
+    const { data, etag } = await readJsonState(ops, p);
+    const next = update(data);
+    const body = JSON.stringify(next, null, 2);
+    const r = etag ? await ops.replace(p, body, 'application/json', etag) : await ops.create(p, body, 'application/json');
+    if (r === 'replaced' || r === 'created') return next;
+  }
+  throw new Error(`${p} を書き換えられませんでした（ほかの実行と重なりました）`);
+}
+
+/** 足した題材（blog/state/topics-auto.json）。無ければ空 */
+export async function readAutoTopics(ops) {
+  const { data } = await readJsonState(ops, AUTO_TOPICS_PATH);
+  return Array.isArray(data?.topics) ? data.topics : [];
+}
+
+/** 検査に通らなかった題材の記録（blog/state/topic-failures.json）。無い・読めなければ空（題材選びは止めない） */
+export async function readTopicFailures(ops) {
+  try {
+    const { data } = await readJsonState(ops, TOPIC_FAILURES_PATH);
+    return Array.isArray(data?.failures) ? data.failures : [];
+  } catch (e) {
+    console.warn('[blog] topic-failures.json を読めませんでした', e);
+    return [];
+  }
+}
+
 const byFile = (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
 
 /**
@@ -236,10 +337,44 @@ export class BlobStore {
     return local ? { slug: local.slug, title: local.title, source: 'local' } : null;
   }
 
-  /** その日に公開できなかった回数（実行の記録の draft・failed）。予備の回が、朝に落ちた題材をもう一度選ばないように */
+  /** その日に公開できなかった回数（記事の実行の記録の draft・failed。題材を足した回は数えない） */
   async failedRunsToday(date) {
-    return (await this.ops.list(`${RUNS_PREFIX}${date}/`)).filter((e) => /^(draft|failed)$/.test(parseRunPath(e.pathname)?.status ?? ''))
-      .length;
+    return (await this.ops.list(`${RUNS_PREFIX}${date}/`)).filter((e) => {
+      const r = parseRunPath(e.pathname);
+      return r !== null && r.slot !== 'topics' && /^(draft|failed)$/.test(r.status);
+    }).length;
+  }
+
+  /**
+   * その日に検査に通らなかった題材の id（topic-failures.json の今日の分＋今日の実行の記録の名前）。
+   * 同じ日に同じ題材をもう一度試さない（予備の回・同じ回の2つ目以降の題材）
+   */
+  async failedTopicsToday(date) {
+    const ids = new Set((await this.topicFailures()).filter((f) => f.date === date).map((f) => f.topicId));
+    for (const e of await this.ops.list(`${RUNS_PREFIX}${date}/`)) {
+      const r = parseRunPath(e.pathname);
+      if (r && r.slot !== 'topics' && /^(draft|failed)$/.test(r.status) && r.topicId) ids.add(r.topicId);
+    }
+    return ids;
+  }
+
+  /** 検査に通らなかった題材の記録（新しいものが後ろ） */
+  async topicFailures() {
+    return readTopicFailures(this.ops);
+  }
+
+  /** 検査に通らなかった題材を記録に足す（その日の鍵を持っている間に呼ぶ。古いものから捨てて最大300件） */
+  async recordTopicFailures(entries) {
+    if (!entries.length) return;
+    await updateJsonState(this.ops, TOPIC_FAILURES_PATH, (cur) => ({
+      version: 1,
+      failures: [...(Array.isArray(cur?.failures) ? cur.failures : []), ...entries].slice(-MAX_FAILURE_ENTRIES),
+    }));
+  }
+
+  /** Claude が足した題材（blog/state/topics-auto.json） */
+  async listAutoTopics() {
+    return readAutoTopics(this.ops);
   }
 
   async acquireLock(date) {
@@ -255,23 +390,7 @@ export class BlobStore {
   }
 
   async takeLock(date) {
-    const p = lockPath(date);
-    const body = JSON.stringify({ runId: this.runId, startedAt: new Date().toISOString() });
-    if ((await this.ops.create(p, body, 'application/json')) === 'created') return { ok: true, ref: p, reused: false };
-    const held = await this.ops.head(p);
-    if (!held) {
-      // ちょうど前の実行が終わって消した
-      if ((await this.ops.create(p, body, 'application/json')) === 'created') return { ok: true, ref: p, reused: false };
-      return { ok: false, reason: '同じ時刻に別の実行が始まったため、こちらは止めました' };
-    }
-    if (Date.now() - Date.parse(held.uploadedAt) < LOCK_STALE_MS) {
-      // 自分が置いた鍵が、送り直しで「すでにある」と返った場合は、自分の鍵
-      const raw = await this.ops.read(p, { fresh: true }).catch(() => null);
-      if (raw?.includes(this.runId)) return { ok: true, ref: p, reused: false };
-      return { ok: false, reason: '今日の自動投稿が実行中です' };
-    }
-    if ((await this.ops.replace(p, body, 'application/json', held.etag)) === 'replaced') return { ok: true, ref: p, reused: true };
-    return { ok: false, reason: '同じ時刻に別の実行が始まったため、こちらは止めました' };
+    return acquireBlobLock(this.ops, lockPath(date), this.runId, '今日の自動投稿が実行中です');
   }
 
   /** content/blog と Blob の記事（題材の重複・内部リンクの検査用）。同じ slug は content/blog を優先。ファイル名（日付）の順 */
@@ -303,9 +422,6 @@ export class BlobStore {
   }
 
   async release(ref) {
-    if (typeof ref !== 'string' || !ref.startsWith(LOCKS_PREFIX)) return;
-    await this.ops
-      .remove(ref)
-      .catch((e) => console.warn('[blog] 鍵を消せませんでした（15分たつと、次の実行が古い鍵として引き継ぎます）', e));
+    await releaseBlobLock(this.ops, ref);
   }
 }

@@ -166,29 +166,44 @@ data/
 
 **2026年12月7日から、Vercel の中で完結しています**（GitHub のアカウントの制限で、GitHub Actions と
 Vercel への push の通知が止まったため。依頼者の方針）。GitHub への push も再デプロイも要りません。
+**同じ日の夕方から、テーマは人が足さなくても尽きません。通った記事だけを、そのまま公開します（下書きにしません）**
+（依頼者「補充しなくても全てのページ完全自動で投稿されるようにして」「下書きせずにそのまま反映させて」）。
 
 1. **Vercel Cron**（`vercel.json` の `crons`）が **日本時間で毎朝9:20** に `/api/cron/daily-post` を呼ぶ
-2. `scripts/topics.mjs` から、まだ書いていないテーマを1つ選ぶ（`content/blog` と Vercel Blob の記事の両方を見る）
+2. まだ書いていないテーマを1つ選ぶ（`content/blog` と Vercel Blob の記事の両方を見る）。
+   `scripts/topics.mjs`（人が用意したテーマ）が先で、選び方はこれまでどおり。書き終えたら、Claude が足したテーマ
+   （Blob の `blog/state/topics-auto.json`）を古い順に使う
 3. Claude（Vercel の環境変数 `ANTHROPIC_MODEL`。未設定なら `claude-haiku-4-5`）で記事を生成
-4. 検証（文字数・内部リンク・重複タイトル・禁止表現）と事実確認を通ったものだけ採用
+4. 検証（文字数・内部リンク・重複タイトル・禁止表現）と事実確認を通ったものだけ採用。
+   通らなければ、そのテーマはやめて、時間が足りる限り同じ回のうちに別のテーマで書き直す（1回の実行で最大3テーマ）
 5. **Vercel Blob**（非公開のストア `toriharu-website-blog`）の `blog/posts/YYYY-MM-DD/スラッグ.md` に保存し、
    サイトを描き直す（ISR。トップの新着・一覧・記事・sitemap.xml）
 
-中身は `scripts/generate-blog-post.mjs` の `runDailyPost()`（もとの GitHub Actions と同じ処理）。
-Cron の入口は `app/api/cron/daily-post/route.ts`、保存先と二重投稿の防止は `scripts/blog-blob.mjs`。
+中身は `scripts/generate-blog-post.mjs` の `runDailyPost()`（もとの GitHub Actions と同じ書かせ方・検査・事実確認）。
+Cron の入口は `app/api/cron/daily-post/route.ts`、保存先と二重投稿の防止は `scripts/blog-blob.mjs`、
+テーマを足すのは `scripts/blog-topics.mjs`。
 サイトは `content/blog`（手書きの記事と、12月5日までの自動投稿）と Blob の記事を合わせて出します
 （`lib/blog.ts`。同じ slug・同じテーマなら `content/blog` を優先）。
 
 - **予備の回**：日本時間 14:20 に `/api/cron/daily-post?slot=backup`。その日の記事がまだ無ければ書く
-  （朝に通らなかったときは、別のテーマにずらす）。あれば、本番のページに出ているかを確かめる
+  （その日に通らなかったテーマは選ばない）。あれば、本番のページに出ているかを確かめる
+- **テーマを足す回**：日本時間 6:20 に `/api/cron/daily-post?slot=topics`。まだ書いていないテーマが **30本を切っていたら**、
+  Claude にテーマの候補を出させ、機械で確かめて足す（下の「テーマが尽きない仕組み」）。30本以上なら Claude を呼ばずに終わる
 - **その日の記事があれば何もしない**（Blob と `content/blog` の両方を見る）。同時に2つ動かないよう、
   Blob に鍵（`blog/locks/YYYY-MM-DD.json`）を置く
-- **検査・事実確認に通らなかった日は、何も公開しない**（下書きも公開しない）。最後の原稿と指摘は、実行の記録に残る
+- **検査・事実確認に通らなかった記事は、公開しない。下書きとして待たせることもしない**。
+  原稿と指摘は実行の記録（`topicAttempts`）にだけ残る。2つ目・3つ目のテーマは、
+  「経過時間＋1.3×（いちばん時間がかかったテーマ）＋60秒」が 600 秒より短いときだけ始める（関数の上限は 800 秒）。
+  通らなかったテーマは Blob の `blog/state/topic-failures.json` に記録し、その日はもう選ばない
+  （Claude が足したテーマは、検査で2回落ちたら使わない。Claude API の失敗は数えない）
 
 ### 記録を見る
 
 毎回の結果は Vercel Blob の `blog/runs/YYYY-MM-DD/時刻-回-結果-テーマ.json` に残ります
-（結果は published・skipped・draft・failed。draft は検査に通らなかった日で、最後の原稿と指摘つき）。
+（結果は published・skipped・failed。failed で検査に通らなかった回は、テーマごとの原稿と指摘つき。
+12月7日の夕方までは、検査に通らなかった日を draft と記録していました）。
+テーマを足した回は `blog/runs/YYYY-MM-DD/時刻-topics-added|skipped|failed.json`
+（候補の数・足したテーマの題名・落ちた候補と理由・モデル・使ったトークン・秒数）。
 
 - Vercel のダッシュボード → プロジェクト toriharu-website → Storage → `toriharu-website-blog` → Browse
 - 経過のログ：Vercel の Logs で `blog.daily` を検索
@@ -198,26 +213,24 @@ Cron の入口は `app/api/cron/daily-post/route.ts`、保存先と二重投稿�
 ```bash
 # 本番で1回動かす（その日の記事があれば何もしない）。プロジェクトに link したフォルダで
 vercel crons run /api/cron/daily-post
+# テーマを足す回を1回動かす（まだ書いていないテーマが30本以上なら、Claude を呼ばずに終わる）
+vercel crons run "/api/cron/daily-post?slot=topics"
 ```
 
 - Git Bash では先頭に `MSYS_NO_PATHCONV=1` を付けてください（パスが書き換えられるため）
 - 止める：`vercel.json` の `crons` を消して本番に公開する（またはダッシュボード → Settings → Cron Jobs で止める）
 - GitHub Actions の方式（`.github/workflows/daily-blog.yml`）は、定時の実行（schedule）を外してあります。
   手で動かすときだけ入力 `legacy` に `yes`。**2つの方式を同時に使わない**
-  （Blob の記事は `content/blog` からは見えないので、同じ日に2本になりうる）
+  （Blob の記事は `content/blog` からは見えないので、同じ日に2本になりうる）。
+  手元・legacy の方式は `scripts/topics.mjs` のテーマだけを使います（Claude が足したテーマは使わない）
 - Blob の記事を Git に移すときは、`content/blog/YYYY-MM-DD-スラッグ.md` としてそのまま置けます（同じ形）
 
-### 準備（2026-12-07 の時点で、Claude の鍵だけ足りない）
+### 鍵と環境変数（本番）
 
-Vercel のプロジェクトの環境変数（Production）に `CRON_SECRET`・`BLOB_READ_WRITE_TOKEN` があります。
-**`ANTHROPIC_API_KEY` は名前だけあって中身が空です**（2026-08-25 にプロジェクトを作ったとき、
-`NEXT_PUBLIC_SITE_URL`・`ANTHROPIC_MODEL` と同じ時刻に作られ、そのまま。2026-12-07 の本番の実行で
-「ANTHROPIC_API_KEY が設定されていません」と確かめた）。鍵が入るまで、毎日の実行は失敗の記録だけ残して止まります
-（Claude は呼ばないので、お金はかかりません）。
-
-直し方：プロジェクトの空の `ANTHROPIC_API_KEY` を消してチームの共有の鍵をつなぐか、正しい鍵を入れる →
-**本番をデプロイし直す**（環境変数は、デプロイし直すまで関数に届きません）→ `vercel crons run /api/cron/daily-post` で
-1本公開されるのを確かめる。値はチャットやソースに書かないでください。
+Vercel のプロジェクトの環境変数（Production）に `CRON_SECRET`・`BLOB_READ_WRITE_TOKEN` があり、
+`ANTHROPIC_API_KEY` はチームの共有の鍵をつないでいます（2026-12-07。プロジェクトを作ったときの中身が空の
+`ANTHROPIC_API_KEY` を消してつなぎ直し、本番をデプロイし直して、その日の記事が公開されたのを確かめた）。
+環境変数を変えたときは、本番をデプロイし直すまで関数に届きません。値はチャットやソースに書かないでください。
 
 ### 試験・手元で内容だけ確認する
 
@@ -247,7 +260,8 @@ ANTHROPIC_API_KEY=xxx DRY_RUN=1 npm run blog:generate
 機械的な検証を通った記事は、もう一度AIに渡して「店について書いた文が、事実の一覧で裏づけられるか」を
 確かめています（事実確認）。正規表現では拾えない創作、たとえば「持ち帰りを見越してタレの濃さを変えている」
 のような文を止めるためです。問題が見つかったときは、その指摘を添えて同じ記事を直させ、最初の1回と直し4回（計5回）で直らなければ
-その日は投稿しません（2026年12月7日に、直しを2回から4回に増やしました）。
+そのテーマはやめて、別のテーマで書き直します（1回の実行で最大3テーマ。どれも通らなければ、その回は何も公開しません）。
+Claude が足したテーマの記事も、まったく同じ検証と事実確認を通ったものだけが公開されます。
 
 **店の情報が変わったら `data/verified-facts.json` も更新してください。**
 ここを直さないと、AIは古い情報のまま書き続けます。サイトの各ページに書いている店の事実（価格、予約の目安、
@@ -256,10 +270,28 @@ ANTHROPIC_API_KEY=xxx DRY_RUN=1 npm run blog:generate
 > 2026年10月に、それまでの25本を見直しました。価格の誤り（とり肝を324円）、「うなぎは予約不要」、
 > 確認できていない保存期間・焼き方の工夫、存在しないページへのリンクなどを直しています。
 
-### テーマを増やす
+### テーマが尽きない仕組み（2026-12-07 夕から）
 
-`scripts/topics.mjs` に追記します。現在46テーマあり、1日1本で約1か月半ぶんです。
-書き切ると「すべてのトピックを書き終えています」と表示して何もしません。
+人が用意したテーマは `scripts/topics.mjs` の48テーマ（12月7日の時点で、まだ書いていないのは12本）。
+書き終えても止まらないよう、`scripts/blog-topics.mjs` が Claude にテーマを足させます。
+
+- いつ：毎朝 6:20 の `slot=topics`（まだ書いていないテーマが30本未満のときだけ。Claude を呼ぶのは最大2回）。
+  記事を書く回で、まだ書いていないテーマが1つも無いときは、その場で1回だけ足してから選ぶ
+- 何を渡すか：記事と同じ店の事実（番号つき）と書いてはいけないこと、これまでのテーマ（用意したもの＋足したもの）、
+  公開した記事の題名・slug・検索語、最近検査に落ちたテーマ、サイトのページが受け持つ検索語（下）、弾く表現、今日の日付と季節。
+  記事と同じモデル・設定で、12〜20個の候補を決まった形の JSON で出させる
+- 機械で確かめて、通らない候補は捨てる（理由は記録に残る）：形・カテゴリ（`lib/blog.ts` の5つ）・
+  id（＝記事の slug）がまだ使われていない・検索語が既存の検索語と同じか、含む・含まれる組み合わせでない・
+  サイトのページが受け持つ検索語でない（例：「和歌山 うなぎ 持ち帰り」は /unagi、「価格」は /menu、「発送」は /takeout、
+  「営業時間」は /access。1つの検索意図には1つのページ）・弾く表現（記事と同じ一覧＋キャンペーン・在庫・休業・口コミ・
+  産地名・健康・店内飲食・分量）・題名と検索語に数字が無い・使った事実（`factsUsed`）が `data/verified-facts.json` にある・
+  題名が既存の題名（記事・用意したテーマ・足したテーマ・同じ回の候補）と似すぎていない
+- 題名の「似すぎ」は、バイグラムの Dice 係数が **0.5 以上**。12月7日に、それまでの記事の題名35本のすべての組で測った
+  最大が 0.531 で、決まり（最大＋0.05 と 0.5 の小さいほう）から 0.5 にした
+- 足したテーマは Blob の `blog/state/topics-auto.json`（`{ "version": 1, "topics": [...] }`）に足すだけで、消さない。
+  書き込むのは鍵 `blog/locks/topics.json` を持っている間だけ（15分より古い鍵は止まった実行の残りとして引き継ぐ）
+- 人がテーマを足したいときは、これまでどおり `scripts/topics.mjs` に追記します（そちらが先に使われます）。
+  足したテーマを使わせたくないときは、`topics-auto.json` からその項目を消してください
 
 ---
 

@@ -8,24 +8,55 @@
  * 確かめること：公開・同じ日の2回目・Git の記事がある日・鍵（実行中／古い鍵の引き継ぎ）・検査に通らない日（試行は 1＋MAX_REVISIONS 回）・
  * API の失敗・時間の上限・題材のずらし・モデルごとの設定（effort・max_tokens・temperature）・Blob の記事も「既存」に数える・
  * 実行の記録の名前・content/blog に書く保存先（手元・legacy）
+ * 2026-12-07 夕から：下書きにしない（落ちた記事は公開せず、同じ回のうちに別の題材で。最大3題材・時間の枠）・その日に落ちた題材は選ばない・
+ * 題材を足す（scripts/blog-topics.mjs：30本未満で足す／30本以上は Claude を呼ばない・候補の確かめ・鍵・消さずに足す・失敗の記録・
+ * 題材が尽きたらその場で足して公開・用意した題材が先）
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { BlobStore, LOCK_STALE_MS, lockPath, memoryBlobOps, parseRunPath, postPath, runPath } from './blog-blob.mjs';
 import {
+  AUTO_TOPICS_PATH,
+  BlobStore,
+  LOCK_STALE_MS,
+  TOPIC_FAILURES_PATH,
+  TOPICS_LOCK_PATH,
+  lockPath,
+  memoryBlobOps,
+  parseRunPath,
+  postPath,
+  runPath,
+} from './blog-blob.mjs';
+import {
+  CATEGORIES,
+  CATEGORY_LABELS,
+  TITLE_DICE_MAX,
+  TOPICS_MIN_UNUSED,
+  checkTopicCandidate,
+  recordTopicsRun,
+  replenishTopics,
+  screenCandidates,
+} from './blog-topics.mjs';
+import {
+  AUTO_TOPIC_MAX_FAILURES,
   MAX_REVISIONS,
+  MAX_TOPIC_ATTEMPTS,
   acceptsEffort,
   buildPostFile,
+  canStartAnotherTopic,
+  countUnusedTopics,
   fileStore,
   parsePostMeta,
   pickTopic,
   readExistingPosts,
   runDailyPost,
+  similarity,
   slugify,
   todayJst,
+  topicId,
+  usableAutoTopics,
 } from './generate-blog-post.mjs';
 import { topics } from './topics.mjs';
 
@@ -92,17 +123,31 @@ function articleFromPrompt(prompt, { title, extra = '' } = {}) {
 /**
  * 偽の Claude クライアント。呼び出しを記録する。
  * write(prompt, n)：書く呼び出しへの返事（記事のオブジェクト）。check(article)：事実確認の返事（unsupported の配列）。
- * fail：常に投げる（API の失敗）
+ * fail：常に投げる（API の失敗）。
+ * topics(params, n)：題材を足す呼び出しへの返事（候補の配列）。topicsFail：題材を足す呼び出しだけ投げる
  */
-function fakeClient({ write, check = () => [], fail = false } = {}) {
+function fakeClient({ write, check = () => [], fail = false, topics: topicReply = () => [], topicsFail = false } = {}) {
   const calls = [];
   let writes = 0;
+  let topicCalls = 0;
   return {
     calls,
+    get topicCalls() {
+      return topicCalls;
+    },
     messages: {
       async create(params, opts) {
         calls.push({ params, opts });
         if (fail) throw new Error('API の試験用の失敗');
+        if (params.output_config?.format?.schema?.properties?.topics) {
+          topicCalls += 1;
+          if (topicsFail) throw new Error('題材の API の試験用の失敗');
+          return {
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 9000, output_tokens: 3000 },
+            content: [{ type: 'text', text: JSON.stringify({ topics: topicReply(params, topicCalls) }) }],
+          };
+        }
         if (params.output_config?.format) {
           return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ unsupported: check(params) }) }] };
         }
@@ -210,33 +255,97 @@ await test('古い鍵（15分より前）は引き継いで公開し、最後に
   assert.ok(!ops.files.has(lockPath(DATE)));
 });
 
-await test(`検査に通らない日：1＋${MAX_REVISIONS} 回試して draft（何も公開しない・原稿と指摘を返す）`, async () => {
+await test(`検査に通らない日：1題材 1＋${MAX_REVISIONS} 回 × ${MAX_TOPIC_ATTEMPTS} 題材試して failed（何も公開しない・下書きも作らない・原稿と指摘は記録に）`, async () => {
   assert.equal(MAX_REVISIONS, 4);
+  assert.equal(MAX_TOPIC_ATTEMPTS, 3);
   const { store, ops } = setup();
   // 毎回「絶品」（禁止の広告表現）を入れてくる
   const client = fakeClient({ write: (prompt) => articleFromPrompt(prompt, { extra: '絶品の香りです。' }) });
   const r = await run(store, client);
-  assert.equal(r.status, 'draft');
-  assert.equal(r.attempts, 1 + MAX_REVISIONS);
-  assert.equal(client.calls.length, 1 + MAX_REVISIONS, '機械の検査で落ちるので事実確認は呼ばない');
-  assert.equal(r.problems.length, 1 + MAX_REVISIONS);
-  assert.ok(r.problems.every((p) => p.errors.some((e) => /広告表現/.test(e))));
-  assert.ok(r.article?.body.includes('絶品'), '最後の原稿を返す');
-  // 2回目からは前回の原稿と指摘を添えて直させる
+  assert.equal(r.status, 'failed');
+  assert.equal(r.failureKind, 'checks');
+  assert.equal(r.topicsTried, MAX_TOPIC_ATTEMPTS);
+  assert.equal(r.topicAttempts.length, MAX_TOPIC_ATTEMPTS);
+  assert.equal(new Set(r.topicAttempts.map((t) => t.topicId)).size, MAX_TOPIC_ATTEMPTS, '毎回別の題材');
+  assert.equal(r.attempts, MAX_TOPIC_ATTEMPTS * (1 + MAX_REVISIONS));
+  assert.equal(client.calls.length, MAX_TOPIC_ATTEMPTS * (1 + MAX_REVISIONS), '機械の検査で落ちるので事実確認は呼ばない');
+  for (const t of r.topicAttempts) {
+    assert.equal(t.status, 'rejected');
+    assert.equal(t.attempts, 1 + MAX_REVISIONS);
+    assert.equal(t.problems.length, 1 + MAX_REVISIONS);
+    assert.ok(t.problems.every((p) => p.errors.some((e) => /広告表現/.test(e))));
+    assert.ok(t.article?.body.includes('絶品'), '題材ごとに最後の原稿を記録に残す');
+  }
+  assert.equal(r.article, undefined, '下書きとして返さない');
+  // 2回目からは前回の原稿と指摘を添えて直させる（題材ごと）
   assert.equal(client.calls[0].params.messages.length, 1);
   assert.equal(client.calls[1].params.messages.length, 3);
   assert.match(client.calls[1].params.messages[2].content, /広告表現/);
-  assert.equal([...ops.files.keys()].filter((k) => k.startsWith('blog/posts/')).length, 0);
+  assert.equal(client.calls[1 + MAX_REVISIONS].params.messages.length, 1, '2つ目の題材は一から');
+  assert.equal([...ops.files.keys()].filter((k) => k.startsWith('blog/posts/') || k.startsWith('blog/drafts/')).length, 0);
   assert.ok(!ops.files.has(lockPath(DATE)));
+  // 落ちた題材を記録する（その日はもう選ばない）
+  const failures = JSON.parse(ops.files.get(TOPIC_FAILURES_PATH).body).failures;
+  assert.deepEqual(failures.map((f) => f.topicId).sort(), r.topicAttempts.map((t) => t.topicId).sort());
+  assert.ok(failures.every((f) => f.kind === 'checks' && f.date === DATE && f.slot === 'main' && f.reasons.length > 0));
+  assert.deepEqual([...(await store.failedTopicsToday(DATE))].sort(), r.topicAttempts.map((t) => t.topicId).sort());
 });
 
-await test('事実確認の指摘が削れない日も draft（事実確認は毎回呼ぶ）', async () => {
+await test('事実確認の指摘が削れない日も failed（事実確認は毎回呼ぶ・3題材）', async () => {
   const { store } = setup();
   const client = fakeClient({ check: () => [{ sentence: '本文に無い文で、削れない指摘です', reason: '裏づけがありません' }] });
   const r = await run(store, client);
-  assert.equal(r.status, 'draft');
-  assert.equal(r.attempts, 1 + MAX_REVISIONS);
-  assert.equal(client.calls.length, 2 * (1 + MAX_REVISIONS));
+  assert.equal(r.status, 'failed');
+  assert.equal(r.failureKind, 'checks');
+  assert.equal(r.attempts, MAX_TOPIC_ATTEMPTS * (1 + MAX_REVISIONS));
+  assert.equal(client.calls.length, MAX_TOPIC_ATTEMPTS * 2 * (1 + MAX_REVISIONS));
+});
+
+await test('下書きにしない：1つ目の題材が落ちたら、同じ回のうちに別の題材で書いて公開する', async () => {
+  const { store, ops } = setup();
+  let firstTheme = null;
+  const client = fakeClient({
+    write: (prompt) => {
+      const theme = /- テーマ: (.+)/.exec(prompt)[1];
+      firstTheme ??= theme;
+      // 1つ目の題材だけ毎回「絶品」を入れる
+      return articleFromPrompt(prompt, { extra: theme === firstTheme ? '絶品の香りです。' : '' });
+    },
+  });
+  const r = await run(store, client);
+  assert.equal(r.status, 'published', r.reason);
+  assert.equal(r.topicsTried, 2);
+  assert.equal(r.topicAttempts.length, 1);
+  assert.equal(r.topicAttempts[0].title, firstTheme);
+  assert.notEqual(r.topicId, r.topicAttempts[0].topicId);
+  assert.ok(ops.files.has(postPath(DATE, r.slug)));
+  assert.equal([...ops.files.keys()].filter((k) => k.startsWith('blog/posts/')).length, 1);
+  assert.equal([...ops.files.keys()].filter((k) => k.startsWith('blog/drafts/')).length, 0);
+  const failures = JSON.parse(ops.files.get(TOPIC_FAILURES_PATH).body).failures;
+  assert.deepEqual(failures.map((f) => f.topicId), [r.topicAttempts[0].topicId]);
+});
+
+await test('予備の回は、その日に落ちた題材を選ばない', async () => {
+  const { store, ops } = setup();
+  const bad = fakeClient({ write: (prompt) => articleFromPrompt(prompt, { extra: '絶品の香りです。' }) });
+  const morning = await run(store, bad);
+  assert.equal(morning.status, 'failed');
+  const failedIds = morning.topicAttempts.map((t) => t.topicId);
+  const backup = await run(store, fakeClient(), { slot: 'backup' });
+  assert.equal(backup.status, 'published', backup.reason);
+  assert.ok(!failedIds.includes(backup.topicId), '朝に落ちた題材は選ばない');
+  // 次の日は、前の日に落ちた用意した題材も、また選べる
+  const nextDay = pickTopic(await store.listExisting(), { date: '2031-04-11', exclude: await store.failedTopicsToday('2031-04-11') });
+  assert.ok(nextDay);
+  assert.equal(JSON.parse(ops.files.get(TOPIC_FAILURES_PATH).body).failures.length, MAX_TOPIC_ATTEMPTS);
+});
+
+await test('次の題材を始めてよいか：経過＋1.3×いちばん長い題材＋60秒 < 枠', () => {
+  assert.equal(canStartAnotherTopic(0, 0, 600_000), true);
+  assert.equal(canStartAnotherTopic(100_000, 100_000, 600_000), true); // 100＋130＋60＝290
+  assert.equal(canStartAnotherTopic(200_000, 200_000, 600_000), true); // 200＋260＋60＝520
+  assert.equal(canStartAnotherTopic(300_000, 200_000, 600_000), false); // 300＋260＋60＝620
+  assert.equal(canStartAnotherTopic(10_000, 10_000, -1), false);
 });
 
 await test('事実確認の指摘の文は削って確かめ直し、通れば公開', async () => {
@@ -255,12 +364,23 @@ await test('事実確認の指摘の文は削って確かめ直し、通れば�
   assert.equal(ops.files.get(r.location).body.split('無理に作り変えない').length - 1, 9);
 });
 
-await test('API の失敗だけの日は failed（draft にしない）・鍵は消える', async () => {
+await test('API の失敗だけの日は failed（別の題材は試さない・題材のせいにしない）・鍵は消える', async () => {
   const { store, ops } = setup();
   const r = await run(store, fakeClient({ fail: true }));
   assert.equal(r.status, 'failed');
+  assert.equal(r.failureKind, 'error');
+  assert.equal(r.topicsTried, 1, 'API の失敗は別の題材でも同じなので、予備の回に任せる');
   assert.equal(r.article, undefined);
+  assert.equal(r.topicAttempts[0].article, undefined);
   assert.ok(!ops.files.has(lockPath(DATE)));
+  const failures = JSON.parse(ops.files.get(TOPIC_FAILURES_PATH).body).failures;
+  assert.equal(failures[0].kind, 'error');
+  // API の失敗（kind: error）は、足した題材を使わなくする回数に数えない
+  const auto = [{ id: 'unagi-autoerr', category: 'unagi', title: '足した題材', intent: '足した 題材', angle: 'x', createdAt: '2031-01-01T00:00:00Z' }];
+  const errs = Array.from({ length: AUTO_TOPIC_MAX_FAILURES + 1 }, () => ({ topicId: 'unagi-autoerr', date: '2031-04-01', kind: 'error' }));
+  assert.equal(usableAutoTopics(auto, [], { failures: errs }).length, 1);
+  const checks = Array.from({ length: AUTO_TOPIC_MAX_FAILURES }, () => ({ topicId: 'unagi-autoerr', date: '2031-04-01', kind: 'checks' }));
+  assert.equal(usableAutoTopics(auto, [], { failures: checks }).length, 0);
 });
 
 await test('キーが無ければ failed（何も呼ばない）', async () => {
@@ -274,8 +394,9 @@ await test('時間の上限を過ぎたら新しい試行を始めない', async
   const { store } = setup();
   const client = fakeClient({ write: (prompt) => articleFromPrompt(prompt, { extra: '絶品の香りです。' }) });
   const r = await run(store, client, { budgetMs: -1 });
-  assert.equal(r.status, 'draft');
+  assert.equal(r.status, 'failed');
   assert.equal(r.attempts, 1);
+  assert.equal(r.topicsTried, 1, '時間が足りなければ次の題材も始めない');
 });
 
 await test('deadline は呼び出しに打ち切りの signal を渡す', async () => {
@@ -393,6 +514,18 @@ await test('実行の記録の名前', () => {
   assert.deepEqual(parseRunPath(p), { date: DATE, time: '092012', slot: 'backup', status: 'draft', topicId: 'unagi-1atctef' });
   assert.equal(runPath(DATE, '092012', 'main', 'failed'), `blog/runs/${DATE}/092012-main-failed.json`);
   assert.equal(runPath(DATE, '092012', 'main', 'failed', '日本語'), `blog/runs/${DATE}/092012-main-failed.json`);
+  // 題材を足した回
+  const t = runPath(DATE, '062000', 'topics', 'added');
+  assert.equal(t, `blog/runs/${DATE}/062000-topics-added.json`);
+  assert.deepEqual(parseRunPath(t), { date: DATE, time: '062000', slot: 'topics', status: 'added', topicId: undefined });
+});
+
+await test('題材を足した回の失敗は、記事の「落ちた回」に数えない', async () => {
+  const { store, ops } = setup();
+  await ops.create(runPath(DATE, '062000', 'topics', 'failed'), '{}', 'application/json');
+  await ops.create(runPath(DATE, '092000', 'main', 'failed', 'unagi-x1'), '{}', 'application/json');
+  assert.equal(await store.failedRunsToday(DATE), 1);
+  assert.deepEqual([...(await store.failedTopicsToday(DATE))], ['unagi-x1']);
 });
 
 await test('手元・legacy の保存先（content/blog に書く）', async () => {
@@ -418,6 +551,258 @@ await test('buildPostFile の形（もとのスクリプトと同じ前付け）
     s,
     `---\ntitle: "a\\"b"\nslug: "unagi-abc"\ndescription: "d"\npublishedAt: "${DATE}"\nupdatedAt: "${DATE}"\ncategory: "unagi"\nintent: "i"\ntags: ["t1", "t2", "t3", "t4", "t5"]\n---\n本文\n`,
   );
+});
+
+/* ───────────── 題材を足す（scripts/blog-topics.mjs） ───────────── */
+
+/** scripts/topics.mjs の題材をすべて書き終えた content/blog の記事（題材が尽きた状態）。makeContentDir の extra に渡す */
+function allStaticUsed() {
+  return topics.map((t, i) => {
+    const slug = slugify(t.intent, t.category);
+    const date = new Date(Date.UTC(2030, 0, 1 + i)).toISOString().slice(0, 10);
+    return { file: `${date}-${slug}.md`, slug, title: t.title, intent: t.intent };
+  });
+}
+
+/** 確かめに通る候補（偽の Claude の返事） */
+const GOOD_TOPICS = [
+  { category: 'unagi', title: 'うなぎの肝吸いという汁物', intent: 'うなぎ 肝吸い 作り方', searchIntent: '肝吸いがどんな汁物かを知りたい人', angle: '肝吸いという吸い物の一般的な説明。店で肝吸いを扱っているとは書かない。う肝串は事実の範囲だけで触れる。', factsUsed: ['F16'] },
+  { category: 'yakitori', title: '手羽先を炭で香ばしく', intent: '手羽先 炭火 香ばしさ', searchIntent: '手羽先を炭火で焼くと何が違うのか知りたい人', angle: '手羽先を炭火で焼くときの一般論。皮や手羽先は少し焼き直すと香ばしさが戻ること（事実の範囲）。', factsUsed: ['F38'] },
+  { category: 'wakayama', title: '市堀川沿いを歩く', intent: '市堀川 散策 和歌山城', searchIntent: '市堀川のあたりがどんな場所か知りたい人', angle: '和歌山城の西、市堀川沿いの一帯の一般的な紹介。所要時間や周辺の店は書かない。', factsUsed: ['F42'] },
+  { category: 'shokunin', title: 'ショーケースに並ぶもの', intent: 'ショーケース 焼き上がり 店頭', searchIntent: '店頭のショーケースがどう使われているか知りたい人', angle: 'その日焼き上がったものが店頭のショーケースに並ぶこと。品揃えや売り切れは書かない。', factsUsed: ['F13', '串は1本から、鰻は一尾から買える'] },
+  { category: 'season', title: '冬至のころの食卓', intent: '冬至 食卓 献立', searchIntent: '冬至の時期の食卓について知りたい人', angle: '冬至の行事食の一般的な説明。年によって日付が変わるので具体的な日付は書かない。', factsUsed: ['F43'] },
+  { category: 'unagi', title: '粉山椒の振り方', intent: '粉山椒 振り方 蒲焼', searchIntent: '蒲焼に粉山椒をどう振るか知りたい人', angle: '粉山椒の振り方の一般論。紀州の山椒（香山椒）の小袋を扱っていることは事実の範囲で。', factsUsed: ['F17'] },
+  { category: 'yakitori', title: 'ヤゲンなんこつの歯ごたえ', intent: 'ヤゲン 軟骨 食感', searchIntent: 'ヤゲンなんこつの食感の理由を知りたい人', angle: '胸の軟骨の一般的な説明。扱う部位は事実の一覧の範囲で。', factsUsed: ['F32'] },
+  { category: 'wakayama', title: '紀州という呼び名', intent: '紀州 呼び名 由来', searchIntent: '紀州という呼び名の由来を知りたい人', angle: '紀伊の国の呼び名の一般的な説明。断定を避ける。', factsUsed: ['F9'] },
+];
+/** 確かめで落ちる候補（理由つき） */
+const BAD_TOPICS = [
+  // 既存の題材「白焼きの食べ方（うなぎ 白焼き 食べ方）」と同じ検索意図・似た題名
+  { want: /既存の「うなぎ 白焼き 食べ方」|似すぎ/, c: { category: 'unagi', title: '白焼きのおいしい食べ方', intent: 'うなぎ 白焼き 食べ方 おすすめ', searchIntent: '白焼きの食べ方を知りたい人', angle: '白焼きの食べ方の一般論。わさび醤油との合わせ方。', factsUsed: ['F11'] } },
+  // 事実の一覧に無い事実
+  { want: /factsUsed/, c: { category: 'yakitori', title: 'つくねの話', intent: 'つくね 焼き鳥 由来', searchIntent: 'つくねの由来を知りたい人', angle: 'つくねの一般的な説明と、名前の由来について。', factsUsed: ['F99'] } },
+  { want: /factsUsed/, c: { category: 'yakitori', title: '鶏の首のあたり', intent: '鶏 首 肉 名前', searchIntent: '首の肉の呼び名を知りたい人', angle: '首まわりの身の呼び名の一般的な説明。', factsUsed: ['せせりは毎日たくさん焼いている'] } },
+  // 形が違う
+  { want: /angle|intent|searchIntent|factsUsed/, c: { category: 'unagi', title: 'うなぎ' } },
+  { want: /カテゴリ/, c: { ...{ title: '別のカテゴリ', intent: 'べつ カテゴリ', searchIntent: '試験の候補の検索意図です', angle: 'カテゴリがサイトに無い候補の切り口です。', factsUsed: ['F1'] }, category: 'ramen' } },
+  // 弾く表現（健康効果）
+  { want: /健康|効能/, c: { category: 'season', title: '夏の疲労回復とうなぎ', intent: '夏 疲労回復 うなぎ', searchIntent: '夏にうなぎを食べる理由を知りたい人', angle: '夏の疲労回復にうなぎが効く理由を説明する。', factsUsed: ['F6'] } },
+  // ページが受け持つ検索語（/unagi）
+  { want: /受け持ち/, c: { category: 'wakayama', title: '鰻を和歌山で持ち帰る日', intent: '和歌山 鰻 テイクアウト', searchIntent: '和歌山で鰻を持ち帰りたい人', angle: '和歌山で鰻を持ち帰るときのこと。', factsUsed: ['F1'] } },
+  // 事実の一覧に無い数字
+  { want: /数字|似すぎ/, c: { category: 'season', title: '丑の日の数え方', intent: '丑の日 数え方 暦', searchIntent: '丑の日がいつか知りたい人', angle: '2032年の夏の丑の日を案内する。', factsUsed: ['F14'] } },
+  // 同じ回の候補（GOOD_TOPICS[0]）と似た題名
+  { want: /似すぎ/, c: { category: 'unagi', title: 'うなぎの肝吸いという汁物の話', intent: '肝吸い 由来 汁物', searchIntent: '肝吸いの由来を知りたい人', angle: '肝吸いという名前の由来の一般的な説明。', factsUsed: ['F16'] } },
+];
+
+const topicsSetup = ({ low = true } = {}) => setup({ extraLocal: low ? allStaticUsed() : [] });
+
+await test('カテゴリは lib/blog.ts の blogCategories と同じ', () => {
+  const src = fs.readFileSync(path.join(process.cwd(), 'lib', 'blog.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const block = /export const blogCategories = \{([\s\S]*?)\n\} as const/.exec(src)[1];
+  const keys = [...block.matchAll(/^\s+([a-z]+): \{/gm)].map((m) => m[1]);
+  assert.deepEqual([...CATEGORIES].sort(), [...keys].sort());
+  assert.deepEqual(Object.keys(CATEGORY_LABELS).sort(), [...keys].sort());
+});
+
+await test(`題名の近さの上限（${TITLE_DICE_MAX}）は、既存の記事の題名で測った最大＋0.05 と 0.5 の小さいほう以下`, () => {
+  const titles = readExistingPosts().map((p) => p.title);
+  let max = 0;
+  for (let i = 0; i < titles.length; i += 1) for (let j = i + 1; j < titles.length; j += 1) max = Math.max(max, similarity(titles[i], titles[j]));
+  assert.ok(titles.length >= 30, 'content/blog の記事で測る');
+  assert.ok(TITLE_DICE_MAX <= Math.min(max + 0.05, 0.5) + 1e-9, `最大 ${max.toFixed(3)}`);
+});
+
+await test('候補の確かめ：重複・知らない事実・形の違い・弾く表現・受け持ちの検索語・数字・同じ回の似た題名を捨てる', async () => {
+  const existingPosts = readExistingPosts(makeContentDir(allStaticUsed()));
+  const { accepted, rejected } = screenCandidates([...GOOD_TOPICS, ...BAD_TOPICS.map((b) => b.c)], { facts, existingPosts, autoTopics: [], now: NOW });
+  assert.deepEqual(accepted.map((t) => t.title), GOOD_TOPICS.map((t) => t.title), JSON.stringify(rejected.slice(0, 3)));
+  assert.equal(rejected.length, BAD_TOPICS.length);
+  BAD_TOPICS.forEach((b, i) => assert.match(rejected[i].reasons.join(' / '), b.want, `${b.c.title}: ${rejected[i].reasons.join(' / ')}`));
+  for (const t of accepted) {
+    assert.equal(t.source, 'auto');
+    assert.equal(t.createdAt, NOW.toISOString());
+    assert.equal(t.id, slugify(t.intent, t.category));
+    assert.match(t.id, /^[a-z0-9-]+$/);
+  }
+  // 「〜は書かない」の打ち消しの文は、弾く表現に数えない（用意した題材と同じ書き方）
+  const ok = checkTopicCandidate(
+    { category: 'season', title: '寒い日の持ち帰りの段取り', intent: '寒い日 段取り 受け取り', searchIntent: '寒い日に買い物の段取りを知りたい人', angle: '寒い日の受け取りの段取り。健康効果や在庫は書かない。', factsUsed: ['F14'] },
+    { facts, usedIds: new Set(), intents: [], titles: [] },
+  );
+  assert.deepEqual(ok, []);
+});
+
+await test(`題材が ${TOPICS_MIN_UNUSED} 本以上なら Claude を呼ばない（skipped の記録・鍵は消える）`, async () => {
+  const { store, ops } = topicsSetup({ low: false });
+  const client = fakeClient({ topics: () => GOOD_TOPICS });
+  const r = await replenishTopics({ ops, client, facts, existing: await store.listExisting(), now: NOW, log: quiet });
+  assert.equal(r.status, 'skipped', r.reason);
+  assert.equal(client.calls.length, 0);
+  assert.equal(r.unusedBefore, topics.length);
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH));
+  assert.ok(!ops.files.has(AUTO_TOPICS_PATH));
+  const p = await recordTopicsRun(ops, r, { now: NOW });
+  assert.match(p, new RegExp(`^blog/runs/${DATE}/\\d{6}-topics-skipped\\.json$`));
+  assert.equal(JSON.parse(ops.files.get(p).body).addedCount, 0);
+});
+
+await test('題材を足す：30本未満なら候補を出させ、確かめて保存（消さずに足す・2回まで・鍵は消える・書き手と同じ設定）', async () => {
+  const { store, ops } = topicsSetup();
+  const old = { id: 'shokunin-oldauto', category: 'shokunin', title: '前に足した題材の試験', intent: '前に 足した 題材', angle: '試験の題材です。', source: 'auto', createdAt: '2031-01-01T00:00:00.000Z' };
+  await ops.create(AUTO_TOPICS_PATH, JSON.stringify({ version: 1, topics: [old] }), 'application/json');
+  const client = fakeClient({ topics: () => [...GOOD_TOPICS, ...BAD_TOPICS.map((b) => b.c)] });
+  const existing = await store.listExisting();
+  assert.equal(countUnusedTopics(existing, [old]), 1);
+  const r = await replenishTopics({ ops, client, facts, existing, model: 'claude-haiku-4-5', now: NOW, log: quiet });
+  assert.equal(r.status, 'added', r.reason);
+  assert.equal(r.calls, 2, '1回目で30本に届かないので2回目も呼ぶ（2回まで）');
+  assert.equal(client.topicCalls, 2);
+  assert.equal(r.added.length, GOOD_TOPICS.length);
+  assert.equal(r.rejected.length, BAD_TOPICS.length + GOOD_TOPICS.length + BAD_TOPICS.length, '2回目の同じ候補は、1回目に足した題材と重なる');
+  assert.equal(r.unusedBefore, 1);
+  assert.equal(r.unusedAfter, 1 + GOOD_TOPICS.length);
+  assert.deepEqual(r.usage, { input_tokens: 18000, output_tokens: 6000 });
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH), '鍵は消える');
+  const saved = JSON.parse(ops.files.get(AUTO_TOPICS_PATH).body);
+  assert.equal(saved.version, 1);
+  assert.deepEqual(saved.topics[0], old, '前の題材は消さない');
+  assert.deepEqual(saved.topics.slice(1).map((t) => t.title), GOOD_TOPICS.map((t) => t.title));
+  // 書き手と同じモデル・設定（Haiku 4.5：max_tokens 16000・temperature 0.85）＋構造化出力
+  const params = client.calls[0].params;
+  assert.equal(params.model, 'claude-haiku-4-5');
+  assert.equal(params.max_tokens, 16000);
+  assert.equal(params.temperature, 0.85);
+  assert.ok(params.output_config.format.schema.properties.topics);
+  assert.deepEqual(params.output_config.format.schema.properties.topics.items.properties.category.enum, CATEGORIES);
+  // 渡すもの：番号つきの事実・書いてはいけないこと・既存の記事と題材・ページの受け持ち・日付と季節
+  assert.match(params.system, /\[F1\] /);
+  assert.ok(params.system.includes(facts.forbidden[0]));
+  const prompt = params.messages[0].content;
+  for (const s of ['試験の記事その一：炭のはなし', topics[0].intent, '前に足した題材の試験', '/unagi「', '2031-04-10', '季節は春']) assert.ok(prompt.includes(s), s);
+  // 2回目には1回目に通った題材も「すでにある題材」として渡す
+  assert.ok(client.calls[1].params.messages[0].content.includes(GOOD_TOPICS[0].title));
+  // 記録
+  const p = await recordTopicsRun(ops, r, { now: NOW });
+  const rec = JSON.parse(ops.files.get(p).body);
+  assert.match(p, /-topics-added\.json$/);
+  assert.equal(rec.addedCount, GOOD_TOPICS.length);
+  assert.deepEqual(rec.acceptedTitles, GOOD_TOPICS.map((t) => t.title));
+  assert.ok(rec.rejected.every((x) => x.reasons.length > 0));
+  assert.equal(rec.model, 'claude-haiku-4-5');
+  assert.equal(typeof rec.seconds, 'number');
+});
+
+await test('題材の生成の失敗：failed の記録・何も保存しない・鍵は消える／記事の回は no-topic で失敗（記事なし）', async () => {
+  const { store, ops } = topicsSetup();
+  const client = fakeClient({ topicsFail: true });
+  const r = await replenishTopics({ ops, client, facts, existing: await store.listExisting(), now: NOW, log: quiet });
+  assert.equal(r.status, 'failed');
+  assert.equal(r.calls, 2);
+  assert.equal(r.errors.length, 2);
+  assert.ok(!ops.files.has(AUTO_TOPICS_PATH));
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH));
+  const p = await recordTopicsRun(ops, r, { now: NOW });
+  assert.equal(parseRunPath(p).status, 'failed');
+  assert.equal(parseRunPath(p).slot, 'topics');
+  // 記事の回：題材が無い → その場で1回足そうとして失敗 → 記事は書かない
+  const client2 = fakeClient({ topicsFail: true });
+  const post = await run(store, client2, {
+    replenish: ({ existing }) => replenishTopics({ ops, client: client2, facts, existing, now: NOW, force: true, maxCalls: 1, log: quiet }),
+  });
+  assert.equal(post.status, 'failed');
+  assert.equal(post.failureKind, 'no-topic');
+  assert.equal(post.replenish.status, 'failed');
+  assert.equal(client2.topicCalls, 1, 'その場で足すのは1回だけ');
+  assert.equal([...ops.files.keys()].filter((k) => k.startsWith('blog/posts/')).length, 0);
+  assert.ok(!ops.files.has(lockPath(DATE)));
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH));
+});
+
+await test('題材が尽きたら、記事の回の中で1回だけ足し、足した題材で書いて公開する', async () => {
+  const { store, ops } = topicsSetup();
+  const client = fakeClient({ topics: () => GOOD_TOPICS });
+  const r = await run(store, client, {
+    replenish: async ({ existing }) => {
+      const x = await replenishTopics({ ops, client, facts, existing, now: NOW, force: true, maxCalls: 1, log: quiet });
+      await recordTopicsRun(ops, x, { now: NOW });
+      return x;
+    },
+  });
+  assert.equal(r.status, 'published', r.reason);
+  assert.equal(r.topic.source, 'auto');
+  assert.equal(r.replenish.status, 'added');
+  assert.equal(r.replenish.added, GOOD_TOPICS.length);
+  assert.equal(client.topicCalls, 1);
+  const post = ops.files.get(postPath(DATE, r.slug)).body;
+  const intent = parsePostMeta(post, `${DATE}-${r.slug}.md`).intent;
+  assert.ok(GOOD_TOPICS.some((t) => t.intent === intent), '足した題材の検索語が前付けに入る');
+  assert.equal(r.slug, topicId(GOOD_TOPICS.find((t) => t.intent === intent)));
+  assert.ok([...ops.files.keys()].some((k) => /^blog\/runs\/2031-04-10\/\d{6}-topics-added\.json$/.test(k)));
+  // 次の日は、足した題材の残りから選ぶ（もう足さない）
+  const client2 = fakeClient({ topics: () => GOOD_TOPICS });
+  const next = await run(store, client2, { now: new Date('2031-04-11T00:20:00Z'), replenish: () => assert.fail('足さない') });
+  assert.equal(next.status, 'published', next.reason);
+  assert.equal(next.topic.source, 'auto');
+  assert.notEqual(next.topicId, r.topicId);
+  assert.equal(client2.topicCalls, 0);
+});
+
+await test('用意した題材が先・足した題材は古い順（直近3本のカテゴリを避ける）・2回落ちた足した題材は使わない', () => {
+  const auto = [
+    { id: 'season-a1', category: 'season', title: '足した題材A', intent: 'あ い', angle: 'x', createdAt: '2031-01-02T00:00:00Z' },
+    { id: 'unagi-b1', category: 'unagi', title: '足した題材B', intent: 'う え', angle: 'x', createdAt: '2031-01-01T00:00:00Z' },
+    { id: 'yakitori-c1', category: 'yakitori', title: '足した題材C', intent: 'お か', angle: 'x', createdAt: '2031-01-03T00:00:00Z' },
+  ];
+  // 用意した題材が残っていれば、足した題材があっても用意した題材（これまでと同じ選び方）
+  const fresh = readExistingPosts(makeContentDir());
+  assert.equal(pickTopic(fresh, { date: DATE, autoTopics: auto }), pickTopic(fresh, { date: DATE }));
+  assert.ok(topics.includes(pickTopic(fresh, { date: DATE, autoTopics: auto })));
+  // 用意した題材を書き終えた：足した題材を古い順に。直近3本と同じカテゴリ（unagi）は後回し
+  const used = [
+    ...allStaticUsed().map((p) => ({ ...p })),
+    ...[7, 8, 9].map((d) => ({ file: `2031-04-0${d}-unagi-r${d}.md`, slug: `unagi-r${d}`, title: `直近${d}`, intent: `直近 ${d}` })),
+  ];
+  assert.equal(countUnusedTopics(used, auto), 3);
+  assert.equal(pickTopic(used, { date: DATE, autoTopics: auto }).id, 'season-a1');
+  assert.equal(pickTopic(used, { date: DATE, autoTopics: auto, exclude: new Set(['season-a1']) }).id, 'yakitori-c1');
+  assert.equal(pickTopic(used, { date: DATE, autoTopics: auto, exclude: new Set(['season-a1', 'yakitori-c1']) }).id, 'unagi-b1');
+  assert.equal(pickTopic(used, { date: DATE, autoTopics: auto, exclude: new Set(['season-a1', 'yakitori-c1', 'unagi-b1']) }), null);
+  // 1回落ちた題材は後ろへ、2回（検査）落ちた題材は使わない
+  const once = [{ topicId: 'season-a1', date: '2031-04-01', kind: 'checks' }];
+  assert.deepEqual(usableAutoTopics(auto, used, { failures: once }).map((t) => t.id), ['unagi-b1', 'yakitori-c1', 'season-a1']);
+  const twice = [...once, { topicId: 'season-a1', date: '2031-04-02', kind: 'checks' }];
+  assert.deepEqual(usableAutoTopics(auto, used, { failures: twice }).map((t) => t.id), ['unagi-b1', 'yakitori-c1']);
+  // 書いた足した題材は使わない
+  const written = [...used, { file: '2031-04-09-season-a1.md', slug: 'season-a1', title: '足した題材A', intent: 'あ い' }];
+  assert.ok(!usableAutoTopics(auto, written).some((t) => t.id === 'season-a1'));
+});
+
+await test('題材の鍵：実行中（15分以内）なら skipped・人の鍵は消さない／古い鍵は引き継いで足す', async () => {
+  const { store, ops } = topicsSetup();
+  await ops.create(TOPICS_LOCK_PATH, JSON.stringify({ runId: 'other' }), 'application/json');
+  const client = fakeClient({ topics: () => GOOD_TOPICS });
+  const existing = await store.listExisting();
+  const busy = await replenishTopics({ ops, client, facts, existing, now: NOW, log: quiet });
+  assert.equal(busy.status, 'skipped');
+  assert.match(busy.reason, /進行中/);
+  assert.equal(client.calls.length, 0);
+  assert.ok(ops.files.has(TOPICS_LOCK_PATH));
+  ops.age(TOPICS_LOCK_PATH, LOCK_STALE_MS + 60_000);
+  const r = await replenishTopics({ ops, client, facts, existing, now: NOW, log: quiet });
+  assert.equal(r.status, 'added', r.reason);
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH));
+});
+
+await test('読めない topics-auto.json は上書きしない（failed・Claude も呼ばない）', async () => {
+  const { store, ops } = topicsSetup();
+  await ops.create(AUTO_TOPICS_PATH, '{壊れた', 'application/json');
+  const client = fakeClient({ topics: () => GOOD_TOPICS });
+  const r = await replenishTopics({ ops, client, facts, existing: await store.listExisting(), now: NOW, log: quiet });
+  assert.equal(r.status, 'failed');
+  assert.equal(client.calls.length, 0);
+  assert.equal(ops.files.get(AUTO_TOPICS_PATH).body, '{壊れた');
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH));
 });
 
 fs.rmSync(tmpRoot, { recursive: true, force: true });

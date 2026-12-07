@@ -109,13 +109,14 @@
 
 ## 自動投稿（2026-12-07 から Vercel の中で完結：依頼者の方針。GitHub のアカウントの制限で Actions と push の通知が止まったため）
 
-- **Vercel Cron（`vercel.json` の crons：毎朝 9:20・予備 14:20）→ `app/api/cron/daily-post` → 書く・検査・事実確認 → Vercel Blob（非公開のストア `toriharu-website-blog`）に置く → ISR で描き直す**。GitHub への push も再デプロイも要らない
-- 中身は `scripts/generate-blog-post.mjs` の `runDailyPost()`（もとの Actions と同じ題材選び・検査・事実確認）。直す回数は最大4回（2026-12-07 に 2→4）
+- **Vercel Cron（`vercel.json` の crons：毎朝 9:20・予備 14:20・テーマを足す回 6:20）→ `app/api/cron/daily-post` → 書く・検査・事実確認 → Vercel Blob（非公開のストア `toriharu-website-blog`）に置く → ISR で描き直す**。GitHub への push も再デプロイも要らない
+- 中身は `scripts/generate-blog-post.mjs` の `runDailyPost()`（もとの Actions と同じ書かせ方・検査・事実確認）。直す回数は最大4回（2026-12-07 に 2→4）
 - サイトは `content/blog`（手書きの記事と 12/5 までの自動投稿）と Blob の記事を合わせて出す（`lib/blog.ts`。同じ slug・同じテーマは content/blog を優先）。記事の一覧を使う場所は `getAllPosts()` だけを使う
-- 検査と事実確認に通った記事だけを、そのまま公開する（下書きにしない。もとの Actions と同じ）。通らなければ何も公開しない。**検査を緩めて公開を増やさない**
-- GitHub Actions の方式（`.github/workflows/daily-blog.yml`）は schedule を外した（入力 legacy=yes のときだけ動く）。**2つの方式を同時に動かさない**
-- 記録：Vercel Blob の `blog/runs/<日付>/…json`（ダッシュボード → Storage → toriharu-website-blog → Browse）。手で動かす：`vercel crons run /api/cron/daily-post`。止める：`vercel.json` の crons を消して本番に公開
-- `ANTHROPIC_API_KEY`・`CRON_SECRET`・`BLOB_READ_WRITE_TOKEN` は Vercel の環境変数。値はチャットに貼らない。**2026-12-07 の時点で ANTHROPIC_API_KEY は中身が空**（プロジェクトを作ったときのまま）→ 鍵を入れて本番をデプロイし直すまで、毎日の実行は失敗の記録だけ残して止まる（Claude は呼ばない）
+- **検査と事実確認に通った記事だけを、そのまま公開する（下書きにしない。依頼者「下書きせずにそのまま反映」2026-12-07）**。通らなければ公開せず、原稿と指摘は実行の記録（`topicAttempts`）にだけ残し、時間が足りる限り同じ回のうちに別のテーマで書き直す（1回の実行で最大3テーマ。経過＋1.3×いちばん長いテーマ＋60秒 < 600秒のときだけ次を始める）。通らなかったテーマは `blog/state/topic-failures.json` に残し、その日はもう選ばない。**検査を緩めて公開を増やさない**
+- **テーマは尽きない（依頼者「補充しなくても全てのページ完全自動で」2026-12-07）**：`scripts/topics.mjs`（人が用意したテーマ）が先、書き終えたら Claude が足したテーマ（Blob の `blog/state/topics-auto.json`）を古い順に。足すのは `scripts/blog-topics.mjs`：毎朝 6:20 の `?slot=topics` で、まだ書いていないテーマが30本未満のときだけ（Claude は最大2回。30本以上なら呼ばない）。記事の回でテーマが1つも無ければ、その場で1回だけ足す。候補は機械で確かめる（形・カテゴリ・id が未使用・検索語の重なり・ページが受け持つ検索語・弾く表現・数字・事実の番号・題名の近さ＝Dice 0.5 以上は捨てる。既存の題名の組の最大 0.531 から決めた）。足したテーマの記事も、同じ検査・事実確認を通ったものだけが公開される
+- GitHub Actions の方式（`.github/workflows/daily-blog.yml`）は schedule を外した（入力 legacy=yes のときだけ動く。`scripts/topics.mjs` のテーマだけを使う）。**2つの方式を同時に動かさない**
+- 記録：Vercel Blob の `blog/runs/<日付>/…json`（テーマを足した回は `…-topics-added|skipped|failed.json`。ダッシュボード → Storage → toriharu-website-blog → Browse）。手で動かす：`vercel crons run /api/cron/daily-post`・`vercel crons run "/api/cron/daily-post?slot=topics"`。止める：`vercel.json` の crons を消して本番に公開
+- `ANTHROPIC_API_KEY`・`CRON_SECRET`・`BLOB_READ_WRITE_TOKEN` は Vercel の環境変数。値はチャットに貼らない。ANTHROPIC_API_KEY は 2026-12-07 にチームの共有の鍵につなぎ直した（プロジェクトを作ったときの空の値を消した）。環境変数を変えたら本番をデプロイし直す
 - 本番への公開は、GitHub → Vercel の自動の公開が止まっているあいだは `vercel deploy --prod`（Git のコミットだけを取り出したフォルダから。.env などを送らない）
 - 試験：`npm run blog:test`（偽の Claude・メモリーの Blob。お金を使わない）。詳しくは README.md の「ブログの自動投稿」
 

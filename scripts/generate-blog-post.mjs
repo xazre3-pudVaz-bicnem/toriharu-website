@@ -8,6 +8,12 @@
  *   記事は Git ではなく Vercel Blob に置く（scripts/blog-blob.mjs。サイトは content/blog と合わせて読む：lib/blog.ts）。
  *   GitHub への push も再デプロイも要らない（ISR で表示）。
  *
+ * 【2026-12-07 夕から：題材は尽きない・落ちた記事は別の題材で】（依頼者「補充しなくても完全自動で」「下書きせずにそのまま反映」）
+ *   題材は scripts/topics.mjs（人が用意した題材）を先に、これまでどおりの選び方で使い、書き終えたら Claude が足した題材
+ *   （Vercel Blob の blog/state/topics-auto.json。scripts/blog-topics.mjs が毎朝の slot=topics で足す）を古い順に使う。
+ *   検査・事実確認に通った記事だけをそのまま公開する（下書きにしない）。通らなかった記事は公開せず、実行の記録にだけ残し、
+ *   同じ回のうちに別の題材で書き直す（1回の実行で最大 MAX_TOPIC_ATTEMPTS 題材。時間が足りなければ予備の回で）。
+ *
  * このファイルを直接動かしたとき（手元・GitHub Actions の legacy）は、もとのとおり content/blog に書く。
  * **Vercel Cron と同時に使わないこと**（Blob の記事は content/blog からは見えないので、同じ日に2本になりうる）。
  * リポジトリのルートで動かす（npm run blog:generate）。
@@ -38,7 +44,8 @@ export function readFacts() {
   return JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'verified-facts.json'), 'utf8'));
 }
 
-const MODEL = process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-4-5';
+/** 書くモデル（題材を足す scripts/blog-topics.mjs も同じモデル・同じ設定で呼ぶ） */
+export const MODEL = process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-4-5';
 const DRY_RUN = process.env.DRY_RUN === '1';
 
 /*
@@ -56,6 +63,19 @@ const acceptsTemperature = (model) => /^claude-(haiku-4-5|sonnet-4-[56]|opus-4-[
  */
 export const acceptsEffort = (model) => /^claude-(haiku-[5-9]|sonnet-(4-[6-9]|[5-9])|opus-(4-[5-9]|[5-9])|fable-|mythos-)/.test(model);
 const WRITE_EFFORT = 'high';
+
+/**
+ * 書く呼び出しの設定（max_tokens・temperature・考える量）。題材を足す呼び出し（scripts/blog-topics.mjs）も同じものを使う。
+ * 新しいモデルは考える分も出力に数えるので余裕を持たせる（使った分だけの課金）。考える量を high にするモデルでは 32000（2026-12-07）
+ */
+export function writerSettings(model, attempt = 0) {
+  const effort = acceptsEffort(model);
+  return {
+    max_tokens: effort ? 32000 : 16000,
+    ...(acceptsTemperature(model) ? { temperature: attempt === 0 ? 0.85 : 0.7 } : {}),
+    ...(effort ? { output_config: { effort: WRITE_EFFORT } } : {}),
+  };
+}
 
 /**
  * 直す回数の上限（1回目のあと、指摘を添えて直させる回数）。2026-12-07 に 2 から 4 にした（依頼者の方針）。
@@ -116,18 +136,65 @@ function similarity(a, b) {
   return (2 * hit) / (A.size + B.size);
 }
 
+/** 題材の id（記事の slug と同じ。カテゴリ＋検索意図のハッシュ） */
+export const topicId = (t) => t.id || slugify(t.intent, t.category);
+
+/** Claude が足した題材は、検査に通らなかった回数がこれに達したら使わない（同じ題材で毎日落ちないように） */
+export const AUTO_TOPIC_MAX_FAILURES = 2;
+
 /**
- * まだ書いていないトピックを選ぶ。全部書き終えたら、いちばん古いものを更新候補に回す。
- * offset は、その日に公開できなかった回数（Vercel Cron の予備の回が、朝に落ちた題材をもう一度選ばないように。
- * 実行の記録 blog/runs/<日付>/ で数える。ふだんの1回目は 0 で、これまでと同じ題材になる）。
+ * 使える「足した題材」（blog/state/topics-auto.json）を、使う順に並べる。
+ * まだ書いていない・その日に落ちていない・検査に落ちた回数が AUTO_TOPIC_MAX_FAILURES 未満のもの。
+ * 古い順（createdAt）。一度落ちたものは、落ちていないものの後ろへ（落ちた日の古い順）。
  */
-export function pickTopic(existing, { date = todayJst(), offset = 0 } = {}) {
+export function usableAutoTopics(autoTopics, existing, { exclude = new Set(), failures = [] } = {}) {
   const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
-  const unused = topics.filter((t) => !usedIntents.has(t.intent));
+  const usedSlugs = new Set(existing.map((p) => p.slug));
+  const staticIntents = new Set(topics.map((t) => t.intent));
+  const failed = new Map();
+  for (const f of failures) {
+    // API の失敗など（kind: error）は題材のせいではないので数えない
+    if (f?.kind === 'error') continue;
+    const cur = failed.get(f.topicId) ?? { count: 0, last: '' };
+    failed.set(f.topicId, { count: cur.count + 1, last: f.date > cur.last ? f.date : cur.last });
+  }
+  return autoTopics
+    .filter((t) => t && t.intent && t.category && t.title)
+    .filter((t) => !usedIntents.has(t.intent) && !staticIntents.has(t.intent) && !usedSlugs.has(topicId(t)))
+    .filter((t) => !exclude.has(topicId(t)) && (failed.get(topicId(t))?.count ?? 0) < AUTO_TOPIC_MAX_FAILURES)
+    .map((t) => ({ t, f: failed.get(topicId(t)) }))
+    .sort((a, b) => {
+      if (Boolean(a.f) !== Boolean(b.f)) return a.f ? 1 : -1;
+      if (a.f && b.f && a.f.last !== b.f.last) return a.f.last < b.f.last ? -1 : 1;
+      const ca = String(a.t.createdAt ?? '');
+      const cb = String(b.t.createdAt ?? '');
+      if (ca !== cb) return ca < cb ? -1 : 1;
+      return topicId(a.t) < topicId(b.t) ? -1 : 1;
+    })
+    .map(({ t }) => ({ ...t, source: 'auto' }));
+}
+
+/** まだ書いていない題材の数（用意した題材＋使える足した題材）。題材を足すかどうか（30本未満）に使う */
+export function countUnusedTopics(existing, autoTopics = [], failures = []) {
+  const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
+  return topics.filter((t) => !usedIntents.has(t.intent)).length + usableAutoTopics(autoTopics, existing, { failures }).length;
+}
+
+/**
+ * まだ書いていないトピックを選ぶ。
+ * 1. scripts/topics.mjs（人が用意した題材）を先に、これまでどおりの選び方で（直近3本と別カテゴリを優先・日付で決定的に）。
+ * 2. 書き終えたら、Claude が足した題材（autoTopics）を古い順に（直近3本と別カテゴリのものがあれば先に）。
+ * 3. どちらも無ければ null。
+ * exclude は、その日に検査に通らなかった題材の id（同じ日に同じ題材を試さない。予備の回・同じ回の2つ目以降）。
+ * offset は、日付で選ぶ位置をずらす数（ふだんは 0。0 のときは、これまでと同じ題材になる）。
+ */
+export function pickTopic(existing, { date = todayJst(), offset = 0, exclude = new Set(), autoTopics = [], failures = [] } = {}) {
+  const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
+  const unused = topics.filter((t) => !usedIntents.has(t.intent) && !exclude.has(topicId(t)));
+  // カテゴリが連続しないよう、直近の記事と別カテゴリを優先する
+  const recentCategories = existing.slice(-3).map((p) => p.file);
 
   if (unused.length > 0) {
-    // カテゴリが連続しないよう、直近の記事と別カテゴリを優先する
-    const recentCategories = existing.slice(-3).map((p) => p.file);
     const preferred = unused.filter(
       (t) => !recentCategories.some((f) => f.includes(`-${t.category}-`)),
     );
@@ -137,7 +204,9 @@ export function pickTopic(existing, { date = todayJst(), offset = 0 } = {}) {
     return pool[(seed + offset) % pool.length];
   }
 
-  return null;
+  const auto = usableAutoTopics(autoTopics, existing, { exclude, failures });
+  if (auto.length === 0) return null;
+  return auto.find((t) => !recentCategories.some((f) => f.includes(`-${t.category}-`))) ?? auto[0];
 }
 
 export function slugify(intent, category) {
@@ -243,6 +312,72 @@ function extractJson(text) {
   return JSON.parse(trimmed.slice(start, end + 1));
 }
 
+/**
+ * 記事の題名・本文で弾く表現（validate() が使う。題材を足すとき＝scripts/blog-topics.mjs も同じ一覧で弾く）。
+ * 2026-12-07 に validate() の中から外へ出しただけで、中身は変えていない。
+ */
+export const BANNED = [
+  { re: /店内でお召し上が|イートイン|客席をご用意|店内飲食|お席/, msg: '店内飲食に触れています' },
+  { re: /オンラインショップ|通販サイト|カートに入れ|ネット注文|オンラインで注文/, msg: '通販サイトに触れています' },
+  {
+    re: /疲労回復|夏バテに効|滋養強壮|健康に良|健康にいい|栄養|スタミナ|精がつ|体にいい|体に良い/,
+    msg: '健康・栄養の効能に踏み込んでいます',
+  },
+  { re: /究極|絶品|最高品質|感動の|至高|極上/, msg: '大げさな広告表現があります' },
+  { re: /\d{4}年\d{1,2}月\d{1,2}日|今年の土用の丑の日は\d/, msg: '年によって変わる日付を書いています' },
+  { re: /創業\s*\d{4}\s*年|明治\d+年に創業/, msg: '未確認の創業年を書いています' },
+  { re: /[0-9０-９]\s*代目/, msg: '「〇代目」という未確認の表現があります' },
+
+  /* ── 鰻・焼き鳥の工程の取り違え ── */
+  {
+    re: /骨ごと|骨まで軟らか|骨まで柔らか|骨も食べ/,
+    msg: '骨の扱いが事実と違います（中骨は外して骨せんべいにしています）',
+  },
+  {
+    re: /タレに漬け込|タレにつけ込|一晩漬け|マリネ/,
+    msg: 'タレの工程が事実と違います（漬け込むのではなく、くぐらせて焼くのを繰り返します）',
+  },
+  { re: /冷凍で(お|ご)?届け|冷凍便|真空パック/, msg: '確認できていない配送・包装の形態です' },
+  {
+    re: /(焼き鳥|やきとり|串)[^。]{0,15}竹皮|竹皮[^。]{0,15}(焼き鳥|やきとり|串)/,
+    msg: '竹皮に載せて包むと確認できているのは蒲焼だけです',
+  },
+  {
+    re: /日持ち|保存がき|保存が効|冷凍(保存|も可能|できます|が可能)|常温で(保存|置|も大丈夫|構いません)|翌日(まで|中|の朝まで)/,
+    msg: '保存できる期間や方法を書いています（店では目安を示していません）',
+  },
+
+  /* ── 事実より強い言い方 ── */
+  {
+    re: /予約(は)?不要|確実に(ご)?用意(でき|いた|し)|常時(置|並|販売)|毎日確実|必ず(あり|並|ご用意)|開店直後/,
+    msg: '品揃えや予約について、事実より強い言い方をしています',
+  },
+  {
+    re: /(120|百二十|百)年[^。]{0,24}(同じ場所|鰻を(焼|扱|捌)|うなぎを(焼|扱|捌)|持ち帰り専門|火が絶え)/,
+    msg: '120年以上続いているのは商いです（創業の地は西ノ店で、いまは南大工町）',
+  },
+
+  /* ── 店の実績・人気の創作 ── */
+  {
+    re: /問い合わせが増え|注文が増え|ご予約が殺到|人気(です|があります|の商品)|よく売れ|リピーター|常連(の方|さん)/,
+    msg: '店の実績や人気を創作しています',
+  },
+  { re: /評判|口コミ|お客様の声|喜ばれています|好評/, msg: '口コミ・評価に触れています' },
+
+  /* ── 分量の断定 ── */
+  {
+    re: /[0-9０-９一二三四五六七八九十]\s*人前|[0-9０-９]\s*人分|夫婦(ふたり|二人)で分け|に適した量|ちょうどよい量|人で一尾|一人\s*[0-9０-９一二三四五六七八九十]+\s*[〜～~-]?\s*[0-9０-９]*\s*本|[0-9０-９]+\s*[〜～~]\s*[0-9０-９]+\s*(本|尾)/,
+    msg: '確認できていない分量を断定しています',
+  },
+
+  /* ── data/menu.ts にない価格 ── */
+  {
+    /* data/menu.ts にある額のみ許可（焼き鳥194/216/238、う肝324、鰻3,800〜） */
+    re: /(?<![0-9,])(?!194|216|238|324|3,800|3800)[0-9][0-9,]{2,}\s*円/,
+    msg: 'data/menu.ts にない価格を書いています',
+  },
+];
+
 function validate(article, existing) {
   const errors = [];
   if (!article.title || typeof article.title !== 'string') errors.push('title がありません');
@@ -266,67 +401,7 @@ function validate(article, existing) {
     errors.push('内部リンクが本文にありません');
 
   // 事実の取り違えを機械的に拾える範囲でチェック
-  const banned = [
-    { re: /店内でお召し上が|イートイン|客席をご用意|店内飲食|お席/, msg: '店内飲食に触れています' },
-    { re: /オンラインショップ|通販サイト|カートに入れ|ネット注文|オンラインで注文/, msg: '通販サイトに触れています' },
-    {
-      re: /疲労回復|夏バテに効|滋養強壮|健康に良|健康にいい|栄養|スタミナ|精がつ|体にいい|体に良い/,
-      msg: '健康・栄養の効能に踏み込んでいます',
-    },
-    { re: /究極|絶品|最高品質|感動の|至高|極上/, msg: '大げさな広告表現があります' },
-    { re: /\d{4}年\d{1,2}月\d{1,2}日|今年の土用の丑の日は\d/, msg: '年によって変わる日付を書いています' },
-    { re: /創業\s*\d{4}\s*年|明治\d+年に創業/, msg: '未確認の創業年を書いています' },
-    { re: /[0-9０-９]\s*代目/, msg: '「〇代目」という未確認の表現があります' },
-
-    /* ── 鰻・焼き鳥の工程の取り違え ── */
-    {
-      re: /骨ごと|骨まで軟らか|骨まで柔らか|骨も食べ/,
-      msg: '骨の扱いが事実と違います（中骨は外して骨せんべいにしています）',
-    },
-    {
-      re: /タレに漬け込|タレにつけ込|一晩漬け|マリネ/,
-      msg: 'タレの工程が事実と違います（漬け込むのではなく、くぐらせて焼くのを繰り返します）',
-    },
-    { re: /冷凍で(お|ご)?届け|冷凍便|真空パック/, msg: '確認できていない配送・包装の形態です' },
-    {
-      re: /(焼き鳥|やきとり|串)[^。]{0,15}竹皮|竹皮[^。]{0,15}(焼き鳥|やきとり|串)/,
-      msg: '竹皮に載せて包むと確認できているのは蒲焼だけです',
-    },
-    {
-      re: /日持ち|保存がき|保存が効|冷凍(保存|も可能|できます|が可能)|常温で(保存|置|も大丈夫|構いません)|翌日(まで|中|の朝まで)/,
-      msg: '保存できる期間や方法を書いています（店では目安を示していません）',
-    },
-
-    /* ── 事実より強い言い方 ── */
-    {
-      re: /予約(は)?不要|確実に(ご)?用意(でき|いた|し)|常時(置|並|販売)|毎日確実|必ず(あり|並|ご用意)|開店直後/,
-      msg: '品揃えや予約について、事実より強い言い方をしています',
-    },
-    {
-      re: /(120|百二十|百)年[^。]{0,24}(同じ場所|鰻を(焼|扱|捌)|うなぎを(焼|扱|捌)|持ち帰り専門|火が絶え)/,
-      msg: '120年以上続いているのは商いです（創業の地は西ノ店で、いまは南大工町）',
-    },
-
-    /* ── 店の実績・人気の創作 ── */
-    {
-      re: /問い合わせが増え|注文が増え|ご予約が殺到|人気(です|があります|の商品)|よく売れ|リピーター|常連(の方|さん)/,
-      msg: '店の実績や人気を創作しています',
-    },
-    { re: /評判|口コミ|お客様の声|喜ばれています|好評/, msg: '口コミ・評価に触れています' },
-
-    /* ── 分量の断定 ── */
-    {
-      re: /[0-9０-９一二三四五六七八九十]\s*人前|[0-9０-９]\s*人分|夫婦(ふたり|二人)で分け|に適した量|ちょうどよい量|人で一尾|一人\s*[0-9０-９一二三四五六七八九十]+\s*[〜～~-]?\s*[0-9０-９]*\s*本|[0-9０-９]+\s*[〜～~]\s*[0-9０-９]+\s*(本|尾)/,
-      msg: '確認できていない分量を断定しています',
-    },
-
-    /* ── data/menu.ts にない価格 ── */
-    {
-      /* data/menu.ts にある額のみ許可（焼き鳥194/216/238、う肝324、鰻3,800〜） */
-      re: /(?<![0-9,])(?!194|216|238|324|3,800|3800)[0-9][0-9,]{2,}\s*円/,
-      msg: 'data/menu.ts にない価格を書いています',
-    },
-  ];
+  const banned = BANNED;
   for (const b of banned) {
     if (b.re.test(body) || b.re.test(String(article.title))) errors.push(b.msg);
   }
@@ -532,15 +607,11 @@ async function generate(client, topic, existing, attempt, previous, { model, fac
     );
   }
 
-  const effort = acceptsEffort(model);
   const res = await client.messages.create(
     {
       model,
-      // 新しいモデルは考える分も出力に数えるので余裕を持たせる（使った分だけの課金）。
-      // 考える量を high にするモデルでは、考える分が増えるので 32000（2026-12-07）
-      max_tokens: effort ? 32000 : 16000,
-      ...(acceptsTemperature(model) ? { temperature: attempt === 0 ? 0.85 : 0.7 } : {}),
-      ...(effort ? { output_config: { effort: WRITE_EFFORT } } : {}),
+      // max_tokens・temperature・考える量（writerSettings。題材を足す呼び出しと同じ）
+      ...writerSettings(model, attempt),
       system: buildSystemPrompt(facts),
       messages,
     },
@@ -709,6 +780,17 @@ export function fileStore(dir = BLOG_DIR) {
       return { location: `content/blog/${filename}` };
     },
     async release() {},
+    // 手元・legacy には、足した題材も、落ちた題材の記録も無い（scripts/topics.mjs の題材だけを使う。もとのとおり）
+    async listAutoTopics() {
+      return [];
+    },
+    async topicFailures() {
+      return [];
+    },
+    async failedTopicsToday() {
+      return new Set();
+    },
+    async recordTopicFailures() {},
   };
 }
 
@@ -734,19 +816,34 @@ export function buildPostFile({ article, slug, date, topic }) {
 }
 
 /**
+ * 1回の実行で試す題材の数の上限（2026-12-07 夕から。依頼者「下書きせずにそのまま反映」：
+ * 検査に通らなかった記事は公開も下書きもせず、同じ回のうちに別の題材で書き直す）
+ */
+export const MAX_TOPIC_ATTEMPTS = 3;
+
+/** 次の題材を始めてよいか：経過＋1.3×（いちばん長くかかった題材）＋60秒 が、実行の時間の枠（runBudgetMs）より短いときだけ */
+export function canStartAnotherTopic(elapsedMs, longestMs, runBudgetMs) {
+  return elapsedMs + 1.3 * longestMs + 60_000 < runBudgetMs;
+}
+
+/**
  * 1日1本の流れ。Vercel Cron（app/api/cron/daily-post/route.ts。保存先は BlobStore）と、
  * このファイルを直接動かしたとき（保存先は fileStore＝content/blog）で同じ。
  *
  *   1. その日（日本時間）の記事があれば、何もしない（Blob のときは Blob と content/blog の両方を見る）
  *   2. その日の鍵を取る（Blob のとき。同時に2つ動かさない）
- *   3. まだ書いていない題材を選ぶ → 書かせる → 機械の検査 → 事実確認（裏づけの無い文は、まず削って確かめ直す）。
+ *   3. まだ書いていない題材を選ぶ（pickTopic：用意した題材が先、次に足した題材。その日に落ちた題材は選ばない。
+ *      1つも無ければ replenish で題材を足してから選ぶ）→ 書かせる → 機械の検査 → 事実確認（裏づけの無い文は、まず削って確かめ直す）。
  *      通らなければ、指摘を添えて同じ記事を直させる（1回目＋最大 MAX_REVISIONS 回）
- *   4. 通った記事だけを保存する。通らなければ何も公開しない（その日は投稿しない。下書きも作らない）
+ *   4. 通った記事だけを、そのまま公開する（下書きにしない）。通らなければ公開せず、原稿と指摘は実行の記録にだけ残し、
+ *      時間が足りれば別の題材で 3 をやり直す（1回の実行で最大 MAX_TOPIC_ATTEMPTS 題材）。通らなかった題材は記録する
+ *      （store.recordTopicFailures。その日はもう選ばない）
  *
- * budgetMs：これを過ぎたら、新しい試行を始めない。deadline（時刻）：これを過ぎたら、呼び出し中の Claude API も打ち切る。
- * 返す形：{ status: published | skipped | draft | failed | dry-run, reason, date, model, effort, topic, topicId, slug, title,
- *          filename, attempts, problems（試行ごとの指摘）, removed（削った文）, remainingTopics,
- *          article（draft＝検査に通らなかった最後の原稿）, content（dry-run）, durationMs }
+ * budgetMs：これを過ぎたら、新しい直しを始めない。runBudgetMs：次の題材を始めてよいかの枠（canStartAnotherTopic）。
+ * deadline（時刻）：これを過ぎたら、呼び出し中の Claude API も打ち切る。replenish：題材が1つも無いときに1回だけ呼ぶ（題材を足す）。
+ * 返す形：{ status: published | skipped | failed | dry-run, reason, failureKind（checks＝検査に通らなかった・error・no-topic）,
+ *          date, model, effort, topic, topicId, slug, title, filename, attempts, problems（試行ごとの指摘）, removed（削った文）,
+ *          remainingTopics, topicAttempts（通らなかった題材ごとの原稿と指摘）, topicsTried, replenish, content（dry-run）, durationMs }
  */
 export async function runDailyPost({
   store,
@@ -757,13 +854,18 @@ export async function runDailyPost({
   dryRun = false,
   topicOffset = 0,
   budgetMs = Infinity,
+  runBudgetMs = budgetMs,
   deadline = Infinity,
+  replenish = /** @type {null | ((a: { existing: any[] }) => Promise<{ status: string; reason?: string; added?: any[] }>)} */ (null),
+  slot = 'main',
   log = /** @type {{ log: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void }} */ (console),
 }) {
   const started = Date.now();
   const date = todayJst(now);
   const effort = acceptsEffort(model) ? WRITE_EFFORT : null;
-  const run = { store, facts, client, model, effort, date, dryRun, topicOffset, budgetMs, deadline, log, started, about: {} };
+  const run = {
+    store, facts, client, model, effort, date, dryRun, topicOffset, budgetMs, runBudgetMs, deadline, replenish, slot, log, started, about: {},
+  };
   const done = (r) => ({ date, model, effort, ...run.about, ...r, durationMs: Date.now() - started });
 
   if (!client) return done({ status: 'failed', reason: 'ANTHROPIC_API_KEY が設定されていません。' });
@@ -785,27 +887,130 @@ export async function runDailyPost({
   }
 }
 
-/** 題材を選び、書かせて検査し、通れば保存する（runDailyPost の中身。もとの main() の流れ） */
+/** 題材を選んで書かせる（runDailyPost の中身）。通らなければ、時間の許すかぎり別の題材で（最大 MAX_TOPIC_ATTEMPTS） */
 async function writePost(run) {
-  const { store, facts, client, model, effort, date, dryRun, topicOffset, budgetMs, deadline, log, started } = run;
+  const { store, date, dryRun, topicOffset, runBudgetMs, replenish, slot, log, started } = run;
   // ファイル名（日付から始まる）の順。直近の記事のカテゴリを避けるのに使う
   const existing = [...(await store.listExisting())].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  // その日に検査に通らなかった題材（予備の回が、朝に落ちた題材をもう一度選ばないように）
+  const exclude = new Set(await store.failedTopicsToday(date));
+  const failures = await store.topicFailures();
+  let autoTopics = await store.listAutoTopics();
 
-  const topic = pickTopic(existing, { date, offset: topicOffset });
-  if (!topic) {
-    // 何もせずに緑で終わると、題材が尽きたことに誰も気づかない。失敗にして知らせる
-    return { status: 'failed', reason: 'すべてのトピックを書き終えています。scripts/topics.mjs に題材を足してください。' };
+  /** 通らなかった題材（原稿と指摘。公開も下書きもせず、実行の記録にだけ残す） */
+  const tried = [];
+  let longest = 0;
+  let replenished = false;
+  try {
+    for (let n = 0; n < MAX_TOPIC_ATTEMPTS; n += 1) {
+      if (n > 0 && !canStartAnotherTopic(Date.now() - started, longest, runBudgetMs)) {
+        log.warn(`時間が足りないため、${n + 1}つ目の題材は試しません（予備の回で別の題材を試します）`);
+        break;
+      }
+      let topic = pickTopic(existing, { date, offset: topicOffset, exclude, autoTopics, failures });
+      if (!topic && replenish && !replenished) {
+        // まだ書いていない題材が1つも無い → この場で1回だけ題材を足してから選び直す（ふだんは毎朝の slot=topics が先に足している）
+        replenished = true;
+        log.log('まだ書いていない題材がありません。題材を足します（scripts/blog-topics.mjs）');
+        const r = await replenish({ existing }).catch((e) => ({ status: 'failed', reason: e instanceof Error ? e.message : String(e) }));
+        run.about.replenish = { status: r.status, reason: r.reason, added: Array.isArray(r.added) ? r.added.length : 0 };
+        autoTopics = await store.listAutoTopics();
+        topic = pickTopic(existing, { date, offset: topicOffset, exclude, autoTopics, failures });
+      }
+      if (!topic) {
+        if (n === 0) {
+          // 何もせずに緑で終わると、題材が尽きたことに誰も気づかない。失敗にして知らせる
+          return {
+            status: 'failed',
+            failureKind: 'no-topic',
+            reason: 'まだ書いていない題材がありません（scripts/topics.mjs の題材も、足した題材も使い切りました。題材を足す回の記録 blog/runs/<日付>/…-topics-… を見てください）。',
+          };
+        }
+        log.warn('ほかに試せる題材がありません');
+        break;
+      }
+
+      const remaining = countUnusedTopics(existing, autoTopics, failures);
+      if (remaining <= TOPICS_WARN_AT) {
+        log.log(`::warning::まだ書いていない題材が残り${remaining}本です（今日の分を含む）。30本を切ると、毎朝の slot=topics が Claude に題材を足させます。`);
+      }
+      const id = topicId(topic);
+      run.about = {
+        ...run.about,
+        topic: { title: topic.title, category: topic.category, intent: topic.intent, source: topic.source ?? 'static' },
+        topicId: id,
+        remainingTopics: remaining,
+      };
+
+      const t0 = Date.now();
+      const r = await writeTopic(run, topic, existing);
+      longest = Math.max(longest, Date.now() - t0);
+      if (r.status === 'published' || r.status === 'dry-run') {
+        return { ...r, topicsTried: n + 1, ...(tried.length ? { topicAttempts: tried } : {}) };
+      }
+      tried.push({
+        topicId: id,
+        title: topic.title,
+        category: topic.category,
+        intent: topic.intent,
+        source: topic.source ?? 'static',
+        status: r.status,
+        reason: r.reason,
+        attempts: r.attempts,
+        problems: r.problems,
+        removed: r.removed,
+        seconds: Math.round((Date.now() - t0) / 1000),
+        ...(r.article ? { article: r.article } : {}),
+      });
+      exclude.add(id);
+      // 一度も書けなかった（API の失敗など）ときは、別の題材でも同じなので、ここでやめる（予備の回でやり直す）
+      if (r.status === 'error') break;
+    }
+  } finally {
+    // 通らなかった題材を記録する（その日はもう選ばない。足した題材は AUTO_TOPIC_MAX_FAILURES 回で使わない）
+    if (tried.length > 0 && !dryRun) {
+      const at = new Date().toISOString();
+      await store
+        .recordTopicFailures(
+          tried.map((t) => ({
+            topicId: t.topicId,
+            intent: t.intent,
+            title: t.title,
+            source: t.source,
+            date,
+            slot,
+            at,
+            kind: t.status === 'rejected' ? 'checks' : 'error',
+            reasons: (t.problems.at(-1)?.errors ?? []).slice(0, 3),
+          })),
+        )
+        .catch((e) => log.warn(`通らなかった題材を記録できませんでした: ${e instanceof Error ? e.message : String(e)}`));
+    }
   }
 
-  const usedIntents = new Set(existing.map((p) => p.intent).filter(Boolean));
-  const remaining = topics.filter((t) => !usedIntents.has(t.intent)).length;
-  if (remaining <= TOPICS_WARN_AT) {
-    log.log(`::warning::まだ書いていない題材が残り${remaining}本です（今日の分を含む）。scripts/topics.mjs に題材を足してください。`);
-  }
-  const slug = slugify(topic.intent, topic.category);
-  run.about = { topic: { title: topic.title, category: topic.category, intent: topic.intent }, topicId: slug, remainingTopics: remaining };
+  const checks = tried.some((t) => t.status === 'rejected');
+  return {
+    status: 'failed',
+    failureKind: checks ? 'checks' : 'error',
+    reason: checks
+      ? `${tried.length}つの題材で試しましたが、検査・事実確認に通る記事になりませんでした。何も公開していません（下書きも作りません。原稿と指摘はこの記録の topicAttempts）。`
+      : `記事を書けませんでした（Claude API の失敗など）。何も公開していません。`,
+    attempts: tried.reduce((s, t) => s + (t.attempts ?? 0), 0),
+    problems: tried.at(-1)?.problems ?? [],
+    topicsTried: tried.length,
+    topicAttempts: tried,
+  };
+}
 
-  log.log(`テーマ: ${topic.title}（${topic.category}／${topic.intent}）`);
+/**
+ * 1つの題材で書かせて検査し、通れば保存する（もとの main() の流れ）。
+ * 返す形：published・dry-run（通った）／rejected（書けたが検査・事実確認に通らなかった。最後の原稿つき）／error（一度も書けなかった）
+ */
+async function writeTopic(run, topic, existing) {
+  const { store, facts, client, model, effort, date, dryRun, budgetMs, deadline, log, started } = run;
+  const slug = topicId(topic);
+
+  log.log(`テーマ: ${topic.title}（${topic.category}／${topic.intent}${topic.source === 'auto' ? '／足した題材' : ''}）`);
   log.log(`モデル: ${model}${effort ? `（書く・直す考える量: ${effort}）` : ''}`);
 
   // 呼び出しごとに渡すもの。deadline があれば、その時刻で Claude API の呼び出しを打ち切る
@@ -892,10 +1097,10 @@ async function writePost(run) {
   }
 
   if (!article) {
-    // 書けたが検査に通らなかった → draft（何も公開しない。原稿は実行の記録に残す）。一度も書けなかった（API の失敗など）→ failed
+    // 書けたが検査に通らなかった → rejected（公開しない・下書きにもしない。原稿は実行の記録に残す）。一度も書けなかった（API の失敗など）→ error
     return {
-      status: lastCandidate ? 'draft' : 'failed',
-      reason: `${attempts}回試しましたが、公開できる記事になりませんでした。今日は投稿しません。`,
+      status: lastCandidate ? 'rejected' : 'error',
+      reason: `${attempts}回試しましたが、公開できる記事になりませんでした。`,
       attempts,
       problems,
       removed,
@@ -943,7 +1148,7 @@ async function main() {
   }
 }
 
-export { validate, pruneSentences };
+export { validate, pruneSentences, similarity };
 
 // 検証だけをテストから読み込めるよう、また Vercel の関数から読み込めるよう、直接実行されたときだけ記事を生成する
 // （process.argv[1] は node が絶対パスにしている。path.resolve を使うと、Vercel のビルドがプロジェクト全体を関数に入れてしまう）

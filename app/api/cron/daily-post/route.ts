@@ -4,6 +4,7 @@ import { revalidatePath, revalidateTag } from 'next/cache';
 import facts from '@/data/verified-facts.json';
 import { siteUrl } from '@/lib/site';
 import { BLOB_TAG, BlobStore, isBlobConfigured, runPath, vercelBlobOps } from '@/scripts/blog-blob.mjs';
+import { recordTopicsRun, replenishTopics } from '@/scripts/blog-topics.mjs';
 import { createClient, parsePostMeta, readExistingPosts, runDailyPost, todayJst } from '@/scripts/generate-blog-post.mjs';
 
 /**
@@ -12,16 +13,22 @@ import { createClient, parsePostMeta, readExistingPosts, runDailyPost, todayJst 
  *
  *   毎朝 9:20（日本時間）GET /api/cron/daily-post              … 書く → 機械の検査・事実確認 → 通れば Vercel Blob に保存
  *                                                               → サイトを描き直す（ISR。GitHub への push も再デプロイも要らない）
- *   予備 14:20           GET /api/cron/daily-post?slot=backup  … その日の記事が無ければ書く（その日に落ちた回数だけ題材をずらす）。
+ *   予備 14:20           GET /api/cron/daily-post?slot=backup  … その日の記事が無ければ書く（その日に落ちた題材は選ばない）。
  *                                                               あれば本番のページで公開を確かめる（出ていなければ描き直しをもう一度指示する）
- *   ?dry=1 … 書いて検査するだけ（保存しない。原稿を応答に出す）
+ *   題材 6:20            GET /api/cron/daily-post?slot=topics  … まだ書いていない題材が30本を切っていたら、Claude に題材を足させる
+ *                                                               （scripts/blog-topics.mjs。2026-12-07 夕から。30本以上なら Claude を呼ばずに skipped）
+ *   ?dry=1 … 書いて検査するだけ（保存しない。原稿を応答に出す。記事の回だけ）
  *
- * 中身は scripts/generate-blog-post.mjs の runDailyPost（もとの GitHub Actions と同じ題材選び・書かせ方・検査・事実確認。
- * 通らなければ何も公開しない）。保存先は scripts/blog-blob.mjs の BlobStore（鍵・二重投稿の防止）。
+ * 中身は scripts/generate-blog-post.mjs の runDailyPost（もとの GitHub Actions と同じ書かせ方・検査・事実確認。
+ * 通った記事だけをそのまま公開する＝下書きにしない。通らなければ公開せず、時間が許せば同じ回のうちに別の題材で書き直す：最大3題材。
+ * 題材は scripts/topics.mjs が先、使い切ったら Claude が足した題材。1つも無ければ、その場で1回だけ足す）。
+ * 保存先は scripts/blog-blob.mjs の BlobStore（鍵・二重投稿の防止）。
  * 認証：Authorization: Bearer CRON_SECRET（Vercel Cron が自動で付ける）。手で動かすとき：`vercel crons run /api/cron/daily-post`
  * Cron は転送を追わない・失敗しても再試行しない（→ 予備の回）。同じ回を2回呼ぶことがある（→ 鍵とその日の記事の確かめ）。
- * 関数の上限はチーム（Pro・Fluid compute）の 800 秒。新しい試行は 560 秒までに始め、Claude API の呼び出しは 740 秒で打ち切る。
- * 毎回の結果は Vercel Blob の blog/runs/<日付>/<時刻>-<回>-<結果>-<題材>.json に残す（検査に通らなかった日は最後の原稿と指摘も）。
+ * 関数の上限はチーム（Pro・Fluid compute）の 800 秒。新しい直しは 560 秒までに始め、Claude API の呼び出しは 740 秒で打ち切る。
+ * 2つ目・3つ目の題材は「経過＋1.3×（いちばん長くかかった題材）＋60秒 < 600 秒」のときだけ始める（RUN_BUDGET_MS）。
+ * 毎回の結果は Vercel Blob の blog/runs/<日付>/<時刻>-<回>-<結果>-<題材>.json に残す（通らなかった題材の原稿と指摘は topicAttempts）。
+ * 題材を足した回は blog/runs/<日付>/<時刻>-topics-<added|skipped|failed>.json。
  * ログは Vercel の Logs で "blog.daily" を検索。
  */
 export const runtime = 'nodejs';
@@ -30,9 +37,11 @@ export const maxDuration = 800;
 
 const BUDGET_MS = 560_000;
 const HARD_STOP_MS = 740_000;
+/** 2つ目・3つ目の題材を始めてよいかの枠（canStartAnotherTopic） */
+const RUN_BUDGET_MS = 600_000;
 
 type RunResult = {
-  status: 'published' | 'skipped' | 'draft' | 'failed' | 'dry-run';
+  status: 'published' | 'skipped' | 'failed' | 'dry-run';
   reason?: string;
   date: string;
   topicId?: string;
@@ -131,7 +140,8 @@ export async function GET(req: Request) {
 
   const started = Date.now();
   const url = new URL(req.url);
-  const slot = url.searchParams.get('slot') === 'backup' ? 'backup' : 'main';
+  const slotParam = url.searchParams.get('slot');
+  const slot = slotParam === 'backup' ? 'backup' : slotParam === 'topics' ? 'topics' : 'main';
   const dryRun = url.searchParams.get('dry') === '1';
 
   // 経過の記録（Vercel の Logs と、実行の記録の log）
@@ -148,7 +158,8 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, slot, status: 'failed', reason }, { status: 500 });
   }
 
-  const store = new BlobStore({ readLocal: () => readExistingPosts(), parseMeta: parsePostMeta });
+  const ops = vercelBlobOps();
+  const store = new BlobStore({ ops, readLocal: () => readExistingPosts(), parseMeta: parsePostMeta });
   const date = todayJst();
 
   // content/blog（Git の記事。いまは35本以上）が関数に入っているか。入っていないと、書いた題材を「まだ」とみなして
@@ -165,6 +176,33 @@ export async function GET(req: Request) {
     await recordRun(slot, 0, result, lines);
     return Response.json({ ok: false, slot, ...result }, { status: 500 });
   }
+
+  // 題材を足す回（毎朝 6:20）。まだ書いていない題材が30本以上なら、Claude を呼ばずに skipped
+  if (slot === 'topics') {
+    const r = await replenishTopics({
+      ops,
+      client: createClient(),
+      facts,
+      existing: await store.listExisting(),
+      trigger: 'cron',
+      deadline: started + HARD_STOP_MS,
+      log,
+    });
+    console.log(JSON.stringify({ evt: 'blog.daily', slot, status: r.status, reason: r.reason, added: r.added?.length ?? 0 }));
+    const record = await recordTopicsRun(ops, r, { log: lines });
+    const { added, rejected, ...summary } = r;
+    return Response.json(
+      {
+        ok: r.status !== 'failed',
+        slot,
+        ...summary,
+        addedTitles: (added ?? []).map((t: { title: string }) => t.title),
+        rejectedCount: rejected?.length ?? 0,
+        record,
+      },
+      { status: r.status === 'failed' ? 500 : 200 },
+    );
+  }
   // その日に公開できなかった回数だけ、題材を先へずらす（予備の回が、朝に落ちた題材をもう一度選ばないように。読めなければ 0）
   const topicOffset: number = await store.failedRunsToday(date).catch(() => 0);
 
@@ -176,7 +214,25 @@ export async function GET(req: Request) {
       dryRun,
       topicOffset,
       budgetMs: BUDGET_MS,
+      runBudgetMs: RUN_BUDGET_MS,
       deadline: started + HARD_STOP_MS,
+      slot,
+      // まだ書いていない題材が1つも無いとき：その場で1回だけ題材を足す（記録は blog/runs/<日付>/…-topics-…。dry では足さない）
+      replenish: dryRun ? null : async ({ existing }: { existing: unknown[] }) => {
+        const r = await replenishTopics({
+          ops,
+          client: createClient(),
+          facts,
+          existing,
+          trigger: slot,
+          force: true,
+          maxCalls: 1,
+          deadline: started + HARD_STOP_MS,
+          log,
+        });
+        await recordTopicsRun(ops, r);
+        return r;
+      },
       log,
     })) as RunResult),
     // 関数から見えた content/blog の記事の数（記事が関数に入っていることの確かめ）
