@@ -444,7 +444,7 @@ export async function replenishTopics({
   maxCalls = MAX_TOPIC_CALLS,
   minUnused = TOPICS_MIN_UNUSED,
   deadline = Infinity,
-  log = console,
+  log = /** @type {{ log: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void }} */ (console),
 }) {
   const started = Date.now();
   const date = todayJst(now);
