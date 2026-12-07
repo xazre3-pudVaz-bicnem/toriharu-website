@@ -946,7 +946,8 @@ async function main() {
 export { validate, pruneSentences };
 
 // 検証だけをテストから読み込めるよう、また Vercel の関数から読み込めるよう、直接実行されたときだけ記事を生成する
-const isMain = /[\\/]scripts[\\/]generate-blog-post\.mjs$/i.test(path.resolve(process.argv[1] ?? ''));
+// （process.argv[1] は node が絶対パスにしている。path.resolve を使うと、Vercel のビルドがプロジェクト全体を関数に入れてしまう）
+const isMain = /[\\/]scripts[\\/]generate-blog-post\.mjs$/i.test(process.argv[1] ?? '');
 if (isMain) {
   main().catch((err) => {
     console.error(err);
