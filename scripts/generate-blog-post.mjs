@@ -758,7 +758,7 @@ export async function runDailyPost({
   topicOffset = 0,
   budgetMs = Infinity,
   deadline = Infinity,
-  log = console,
+  log = /** @type {{ log: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void }} */ (console),
 }) {
   const started = Date.now();
   const date = todayJst(now);

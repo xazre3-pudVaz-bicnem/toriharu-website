@@ -174,7 +174,14 @@ export function memoryBlobOps() {
   };
 }
 
-/** 少しずつ並べて読む（記事が数百本になっても、一度に数百の要求を出さない） */
+/**
+ * 少しずつ並べて読む（記事が数百本になっても、一度に数百の要求を出さない）
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T) => Promise<R>} fn
+ * @returns {Promise<R[]>}
+ */
 export async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
   let i = 0;
