@@ -35,6 +35,7 @@ import {
   TITLE_DICE_MAX,
   TOPICS_MIN_UNUSED,
   checkTopicCandidate,
+  intentsOverlap,
   recordTopicsRun,
   replenishTopics,
   rescreenAutoTopics,
@@ -574,7 +575,7 @@ const GOOD_TOPICS = [
   { category: 'shokunin', title: 'ショーケースに並ぶもの', intent: 'ショーケース 焼き上がり 店頭', searchIntent: '店頭のショーケースがどう使われているか知りたい人', angle: 'その日焼き上がったものが店頭のショーケースに並ぶこと。品揃えや売り切れは書かない。', factsUsed: ['F13', '串は1本から、鰻は一尾から買える'] },
   { category: 'season', title: '冬至のころの食卓', intent: '冬至 食卓 献立', searchIntent: '冬至の時期の食卓について知りたい人', angle: '冬至の行事食の一般的な説明。年によって日付が変わるので具体的な日付は書かない。', factsUsed: ['F43'] },
   { category: 'unagi', title: '粉山椒の振り方', intent: '粉山椒 振り方 蒲焼', searchIntent: '蒲焼に粉山椒をどう振るか知りたい人', angle: '粉山椒の振り方の一般論。紀州の山椒（香山椒）の小袋を扱っていることは事実の範囲で。', factsUsed: ['F17'] },
-  { category: 'yakitori', title: 'ヤゲンなんこつの歯ごたえ', intent: 'ヤゲン 軟骨 食感', searchIntent: 'ヤゲンなんこつの食感の理由を知りたい人', angle: '胸の軟骨の一般的な説明。扱う部位は事実の一覧の範囲で。', factsUsed: ['F32'] },
+  { category: 'yakitori', title: 'ねぎまという串', intent: 'ねぎま 名前 由来', searchIntent: 'ねぎまという名前の由来を知りたい人', angle: '鶏肉とねぎを交互に刺す串の一般的な説明と、名前の由来の諸説。断定は避ける。扱う部位は事実の一覧の範囲で。', factsUsed: ['F32'] },
   { category: 'wakayama', title: '紀州という呼び名', intent: '紀州 呼び名 由来', searchIntent: '紀州という呼び名の由来を知りたい人', angle: '紀伊の国の呼び名の一般的な説明。断定を避ける。', factsUsed: ['F9'] },
 ];
 /** 確かめで落ちる候補（理由つき） */
@@ -713,12 +714,12 @@ await test('前に足した題材も、いまの確かめで見直す：通ら�
   const { store, ops } = topicsSetup({ low: false });
   const asAuto = (c, i) => ({ ...c, id: slugify(c.intent, c.category), source: 'auto', createdAt: `2031-01-0${i + 1}T00:00:00.000Z` });
   const bad = (title) => BAD_TOPICS.find((b) => b.c.title === title).c;
-  const good = asAuto(GOOD_TOPICS.find((t) => t.title === 'ヤゲンなんこつの歯ごたえ'), 0);
+  const good = asAuto(GOOD_TOPICS.find((t) => t.title === 'ねぎまという串'), 0);
   const badAngle = asAuto(bad('竹皮で包むわけ'), 1);
   const dupStatic = asAuto(bad('塩とタレ、どちらにするか'), 2);
   const already = { ...asAuto(GOOD_TOPICS.find((t) => t.title === '紀州という呼び名'), 3), retired: { at: '2031-01-05T00:00:00.000Z', reasons: ['前の理由'] } };
   // あとから足した題材が、先に足した題材と重なる（古いほうを残す）
-  const dupOlder = asAuto({ ...good, title: 'ヤゲンの軟骨のこと', intent: 'ヤゲン 軟骨 食感 違い' }, 4);
+  const dupOlder = asAuto({ ...good, title: '串の名前のいろいろ', intent: 'ねぎま 名前 由来 意味' }, 4);
   await ops.create(AUTO_TOPICS_PATH, JSON.stringify({ version: 1, topics: [good, badAngle, dupStatic, already, dupOlder] }), 'application/json');
   const client = fakeClient({ topics: () => assert.fail('30本以上なので呼ばない') });
   const existing = await store.listExisting();
@@ -730,7 +731,7 @@ await test('前に足した題材も、いまの確かめで見直す：通ら�
   const why = (id) => r.retired.find((x) => x.id === id).reasons.join(' / ');
   assert.match(why(badAngle.id), /推測させる/);
   assert.match(why(dupStatic.id), /既存の「焼き鳥 タレ 塩 違い」/);
-  assert.match(why(dupOlder.id), /既存の「ヤゲン 軟骨 食感」/);
+  assert.match(why(dupOlder.id), /既存の「ねぎま 名前 由来」/);
   assert.ok(!ops.files.has(TOPICS_LOCK_PATH), '鍵は消える');
   const saved = JSON.parse(ops.files.get(AUTO_TOPICS_PATH).body);
   assert.equal(saved.topics.length, 5, '消さない');
@@ -765,15 +766,34 @@ await test('前に足した題材も、いまの確かめで見直す：通ら�
   assert.equal(JSON.parse(low.ops.files.get(AUTO_TOPICS_PATH).body).topics.length, 5 + r3.added.length);
 });
 
-// 中心の語が1語の検索語（「国産うなぎ とは 違い」）では、その語を含む検索語を重なりにしない／2語以上なら重なり
-await test('検索語の重なり：中心の語（問いの形の語を除く）は2語以上のときだけ比べる', () => {
+// 主題の語＝問いの形の語（とは・違い・選び方など）と一般的な語（うなぎ・焼き鳥・焼き方など）を除いた語
+await test('検索語の重なり：同じ意味の語をそろえ、主題の語で比べる（品物がうなぎ／焼き鳥で分かれていれば別）', () => {
   const ctx = (intents) => ({ facts, usedIds: new Set(), intents, titles: [] });
   const c = (intent) => ({ category: 'unagi', title: '試験の題名です', intent, searchIntent: '試験の検索意図の説明です', angle: '試験の切り口。一般的な説明をする。', factsUsed: ['F1'] });
   assert.deepEqual(checkTopicCandidate(c('うなぎ 肝吸い 作り方'), ctx(['国産うなぎ とは 違い'])), []);
-  assert.deepEqual(checkTopicCandidate(c('国産うなぎ 見分け方'), ctx(['国産うなぎ とは 違い'])), [], '1語の中心は比べない（題名の近さとプロンプトで止める）');
+  assert.match(checkTopicCandidate(c('国産うなぎ 見分け方'), ctx(['国産うなぎ とは 違い'])).join(), /重なります/, '主題（国産うなぎ）が同じ');
   assert.match(checkTopicCandidate(c('うなぎ 蒲焼 白焼き 違い'), ctx(['うなぎ 蒲焼 とは'])).join(), /重なります/);
   assert.match(checkTopicCandidate(c('焼き鳥 温め直し'), ctx(['焼き鳥 持ち帰り 温め方'])).join(), /重なります/, '温め直し＝温め方');
   assert.deepEqual(checkTopicCandidate(c('うなぎ 白焼き 注文'), ctx(['うなぎ 白焼き 食べ方'])), []);
+  // 2026-12-07 の2回目の本番の実行で通ってしまった言い換え
+  const dup = (a, b) => assert.ok(intentsOverlap(a, b) && intentsOverlap(b, a), `${a} ／ ${b}`);
+  const distinct = (a, b) => assert.ok(!intentsOverlap(a, b) && !intentsOverlap(b, a), `${a} ／ ${b}`);
+  dup('焼き鳥 手羽先 温め直し', '焼き鳥 持ち帰り 温め方');
+  dup('焼き鳥 鶏皮 焼き方', '焼き鳥 皮 焼き方');
+  dup('焼き場 火 加減 判断', '焼き場 仕事');
+  dup('焼き鳥 ショーケース 選ぶ', '焼き鳥 うなぎ ショーケース');
+  dup('焼き場 火 判断 経験', '焼き場 火 加減 判断');
+  // 主題が違う・品物が違う・行事が違う
+  distinct('焼き鳥 ハツ 焼き加減', '焼き鳥 レバー 焼き加減');
+  distinct('焼き鳥 ささみ 焼き方', '焼き鳥 皮 焼き方');
+  distinct('うなぎ 温め方 家', '焼き鳥 持ち帰り 温め方');
+  distinct('お花見 うなぎ 焼き鳥', '年末年始 うなぎ 焼き鳥');
+  distinct('敬老の日 うなぎ 贈り物', '父の日 うなぎ 贈り物');
+  // 用意した題材（人が別々の題材として選んだもの）の組で、重なりになるのは3組だけ（2026-12-07 に測った）
+  const curated = [...new Set(topics.map((t) => t.intent))];
+  let hits = 0;
+  for (let i = 0; i < curated.length; i += 1) for (let j = i + 1; j < curated.length; j += 1) if (intentsOverlap(curated[i], curated[j])) hits += 1;
+  assert.ok(hits <= 3, `用意した題材の組の重なり ${hits}`);
 });
 
 await test('題材の生成の失敗：failed の記録・何も保存しない・鍵は消える／記事の回は no-topic で失敗（記事なし）', async () => {
