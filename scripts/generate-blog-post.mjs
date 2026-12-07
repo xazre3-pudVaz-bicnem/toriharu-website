@@ -148,7 +148,7 @@ export const AUTO_TOPIC_MAX_FAILURES = 2;
 
 /**
  * 使える「足した題材」（blog/state/topics-auto.json）を、使う順に並べる。
- * まだ書いていない・その日に落ちていない・検査に落ちた回数が AUTO_TOPIC_MAX_FAILURES 未満のもの。
+ * まだ書いていない・retired でない・その日に落ちていない・検査に落ちた回数が AUTO_TOPIC_MAX_FAILURES 未満のもの。
  * 古い順（createdAt）。一度落ちたものは、落ちていないものの後ろへ（落ちた日の古い順）。
  */
 export function usableAutoTopics(autoTopics, existing, { exclude = new Set(), failures = [] } = {}) {
@@ -163,7 +163,8 @@ export function usableAutoTopics(autoTopics, existing, { exclude = new Set(), fa
     failed.set(f.topicId, { count: cur.count + 1, last: f.date > cur.last ? f.date : cur.last });
   }
   return autoTopics
-    .filter((t) => t && t.intent && t.category && t.title)
+    // retired：あとから強めた確かめに通らなかった題材（scripts/blog-topics.mjs の rescreenAutoTopics。消さずに印だけ付ける）
+    .filter((t) => t && t.intent && t.category && t.title && !t.retired)
     .filter((t) => !usedIntents.has(t.intent) && !staticIntents.has(t.intent) && !usedSlugs.has(topicId(t)))
     .filter((t) => !exclude.has(topicId(t)) && (failed.get(topicId(t))?.count ?? 0) < AUTO_TOPIC_MAX_FAILURES)
     .map((t) => ({ t, f: failed.get(topicId(t)) }))

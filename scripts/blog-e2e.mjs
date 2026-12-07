@@ -37,6 +37,7 @@ import {
   checkTopicCandidate,
   recordTopicsRun,
   replenishTopics,
+  rescreenAutoTopics,
   screenCandidates,
 } from './blog-topics.mjs';
 import {
@@ -566,6 +567,7 @@ function allStaticUsed() {
 
 /** 確かめに通る候補（偽の Claude の返事） */
 const GOOD_TOPICS = [
+  // 既存の「国産うなぎ とは 違い」は中心の語が1語（国産うなぎ）。中心が1語の検索語では、うなぎを含む検索語を止めない
   { category: 'unagi', title: 'うなぎの肝吸いという汁物', intent: 'うなぎ 肝吸い 作り方', searchIntent: '肝吸いがどんな汁物かを知りたい人', angle: '肝吸いという吸い物の一般的な説明。店で肝吸いを扱っているとは書かない。う肝串は事実の範囲だけで触れる。', factsUsed: ['F16'] },
   { category: 'yakitori', title: '手羽先を炭で香ばしく', intent: '手羽先 炭火 香ばしさ', searchIntent: '手羽先を炭火で焼くと何が違うのか知りたい人', angle: '手羽先を炭火で焼くときの一般論。皮や手羽先は少し焼き直すと香ばしさが戻ること（事実の範囲）。', factsUsed: ['F38'] },
   { category: 'wakayama', title: '市堀川沿いを歩く', intent: '市堀川 散策 和歌山城', searchIntent: '市堀川のあたりがどんな場所か知りたい人', angle: '和歌山城の西、市堀川沿いの一帯の一般的な紹介。所要時間や周辺の店は書かない。', factsUsed: ['F42'] },
@@ -593,6 +595,19 @@ const BAD_TOPICS = [
   { want: /数字|似すぎ/, c: { category: 'season', title: '丑の日の数え方', intent: '丑の日 数え方 暦', searchIntent: '丑の日がいつか知りたい人', angle: '2032年の夏の丑の日を案内する。', factsUsed: ['F14'] } },
   // 同じ回の候補（GOOD_TOPICS[0]）と似た題名
   { want: /似すぎ/, c: { category: 'unagi', title: 'うなぎの肝吸いという汁物の話', intent: '肝吸い 由来 汁物', searchIntent: '肝吸いの由来を知りたい人', angle: '肝吸いという名前の由来の一般的な説明。', factsUsed: ['F16'] } },
+  // ここから 2026-12-07 の最初の本番の実行で通ってしまった種類
+  // 問いの形の語（違い・選び方）を除いた中心の語が、既存の「焼き鳥 タレ 塩 違い」と同じ
+  { want: /既存の「焼き鳥 タレ 塩 違い」/, c: { category: 'yakitori', title: '塩とタレ、どちらにするか', intent: '焼き鳥 塩 タレ 選び方', searchIntent: '焼き鳥を塩とタレのどちらで頼むか迷う人', angle: '部位ごとの向き不向きの一般論。塩はご要望を承る形であることは事実の範囲で。', factsUsed: ['F33'] } },
+  // 同じものを指す語（お正月＝年末年始、中骨＝骨せんべい）
+  { want: /既存の「年末年始 うなぎ 焼き鳥」/, c: { category: 'season', title: 'お正月に囲む食卓', intent: 'お正月 うなぎ 焼き鳥', searchIntent: 'お正月の食卓に鰻や焼き鳥を用意したい人', angle: '年の初めの食卓の一般的な話。早めの相談をお願いしていることは事実の範囲で。', factsUsed: ['F14'] } },
+  { want: /既存の「うなぎ 骨せんべい とは」/, c: { category: 'unagi', title: '鰻の中骨を揚げると', intent: 'うなぎ 中骨 揚げ', searchIntent: '鰻の中骨を揚げた食べ物を知りたい人', angle: '中骨を揚げた一品の一般的な説明。毎朝捌いた鰻の中骨であることは事実の範囲で。', factsUsed: ['F15'] } },
+  // 題名が事実の一覧より強い言い方（毎日）
+  { want: /強い言い方/, c: { category: 'yakitori', title: '毎日焼くもも串', intent: 'もも串 炭火 脂', searchIntent: 'もも串を炭火で焼くとどうなるか知りたい人', angle: 'もも肉の脂と炭火の一般論。店の焼き方の手順は書かない。', factsUsed: ['F31'] } },
+  // 事実の一覧に無い工夫・品質を推測させる切り口
+  { want: /推測させる/, c: { category: 'shokunin', title: '竹皮で包むわけ', intent: '竹皮 包む 意味', searchIntent: '蒲焼を竹皮で包む意味を知りたい人', angle: '蒲焼を竹皮に載せることが、持ち帰りのためのどんな工夫かを描く。', factsUsed: ['F12'] } },
+  // /access の受け持ち（場所）・/seasonal の受け持ち（土用の丑の日の予約）
+  { want: /\/access の受け持ち/, c: { category: 'wakayama', title: '南大工町への行き方の目印', intent: '南大工町 場所 目印', searchIntent: '南大工町がどこにあるか知りたい人', angle: '和歌山城の西、市堀川沿いの一帯の一般的な紹介。所要時間は書かない。', factsUsed: ['F42'] } },
+  { want: /\/seasonal の受け持ち/, c: { category: 'season', title: '丑の日の鰻を頼む', intent: '土用の丑の日 予約 早め', searchIntent: '土用の丑の日の鰻をいつ頼めばよいか知りたい人', angle: '注文が重なる時期は早めの連絡をお願いしていることを、事実の範囲で。具体的な日付は書かない。', factsUsed: ['F14'] } },
 ];
 
 const topicsSetup = ({ low = true } = {}) => setup({ extraLocal: low ? allStaticUsed() : [] });
@@ -649,7 +664,7 @@ await test(`題材が ${TOPICS_MIN_UNUSED} 本以上なら Claude を呼ばな�
 
 await test('題材を足す：30本未満なら候補を出させ、確かめて保存（消さずに足す・2回まで・鍵は消える・書き手と同じ設定）', async () => {
   const { store, ops } = topicsSetup();
-  const old = { id: 'shokunin-oldauto', category: 'shokunin', title: '前に足した題材の試験', intent: '前に 足した 題材', angle: '試験の題材です。', source: 'auto', createdAt: '2031-01-01T00:00:00.000Z' };
+  const old = { id: 'shokunin-oldauto', category: 'shokunin', title: '前に足した題材の試験', intent: '前に 足した 題材', searchIntent: '前に足した題材を確かめたい人', angle: '試験の題材です。前に足した題材が消えないことを確かめる。', factsUsed: ['F1'], source: 'auto', createdAt: '2031-01-01T00:00:00.000Z' };
   await ops.create(AUTO_TOPICS_PATH, JSON.stringify({ version: 1, topics: [old] }), 'application/json');
   const client = fakeClient({ topics: () => [...GOOD_TOPICS, ...BAD_TOPICS.map((b) => b.c)] });
   const existing = await store.listExisting();
@@ -666,7 +681,8 @@ await test('題材を足す：30本未満なら候補を出させ、確かめて
   assert.ok(!ops.files.has(TOPICS_LOCK_PATH), '鍵は消える');
   const saved = JSON.parse(ops.files.get(AUTO_TOPICS_PATH).body);
   assert.equal(saved.version, 1);
-  assert.deepEqual(saved.topics[0], old, '前の題材は消さない');
+  assert.deepEqual(saved.topics[0], old, '前の題材は消さない（今の確かめに通るので retired も付かない）');
+  assert.deepEqual(r.retired, []);
   assert.deepEqual(saved.topics.slice(1).map((t) => t.title), GOOD_TOPICS.map((t) => t.title));
   // 書き手と同じモデル・設定（Haiku 4.5：max_tokens 16000・temperature 0.85）＋構造化出力
   const params = client.calls[0].params;
@@ -691,6 +707,73 @@ await test('題材を足す：30本未満なら候補を出させ、確かめて
   assert.ok(rec.rejected.every((x) => x.reasons.length > 0));
   assert.equal(rec.model, 'claude-haiku-4-5');
   assert.equal(typeof rec.seconds, 'number');
+});
+
+await test('前に足した題材も、いまの確かめで見直す：通らない題材は retired の印（消さない・選ばない・数えない）・Claude を呼ばない回でも', async () => {
+  const { store, ops } = topicsSetup({ low: false });
+  const asAuto = (c, i) => ({ ...c, id: slugify(c.intent, c.category), source: 'auto', createdAt: `2031-01-0${i + 1}T00:00:00.000Z` });
+  const bad = (title) => BAD_TOPICS.find((b) => b.c.title === title).c;
+  const good = asAuto(GOOD_TOPICS.find((t) => t.title === 'ヤゲンなんこつの歯ごたえ'), 0);
+  const badAngle = asAuto(bad('竹皮で包むわけ'), 1);
+  const dupStatic = asAuto(bad('塩とタレ、どちらにするか'), 2);
+  const already = { ...asAuto(GOOD_TOPICS.find((t) => t.title === '紀州という呼び名'), 3), retired: { at: '2031-01-05T00:00:00.000Z', reasons: ['前の理由'] } };
+  // あとから足した題材が、先に足した題材と重なる（古いほうを残す）
+  const dupOlder = asAuto({ ...good, title: 'ヤゲンの軟骨のこと', intent: 'ヤゲン 軟骨 食感 違い' }, 4);
+  await ops.create(AUTO_TOPICS_PATH, JSON.stringify({ version: 1, topics: [good, badAngle, dupStatic, already, dupOlder] }), 'application/json');
+  const client = fakeClient({ topics: () => assert.fail('30本以上なので呼ばない') });
+  const existing = await store.listExisting();
+  const r = await replenishTopics({ ops, client, facts, existing, now: NOW, log: quiet });
+  assert.equal(r.status, 'skipped', r.reason);
+  assert.equal(client.calls.length, 0);
+  assert.equal(r.unusedBefore, topics.length + 1, 'retired は数えない');
+  assert.deepEqual(r.retired.map((x) => x.id).sort(), [badAngle.id, dupStatic.id, dupOlder.id].sort());
+  const why = (id) => r.retired.find((x) => x.id === id).reasons.join(' / ');
+  assert.match(why(badAngle.id), /推測させる/);
+  assert.match(why(dupStatic.id), /既存の「焼き鳥 タレ 塩 違い」/);
+  assert.match(why(dupOlder.id), /既存の「ヤゲン 軟骨 食感」/);
+  assert.ok(!ops.files.has(TOPICS_LOCK_PATH), '鍵は消える');
+  const saved = JSON.parse(ops.files.get(AUTO_TOPICS_PATH).body);
+  assert.equal(saved.topics.length, 5, '消さない');
+  assert.deepEqual(saved.topics[0], good);
+  assert.deepEqual(saved.topics[3], already, '前に retired にした題材はそのまま');
+  for (const t of [badAngle, dupStatic, dupOlder]) {
+    const x = saved.topics.find((y) => y.id === t.id);
+    assert.deepEqual({ ...x, retired: undefined }, { ...t, retired: undefined }, '中身は変えない');
+    assert.ok(x.retired.at && x.retired.reasons.length > 0);
+  }
+  assert.deepEqual(usableAutoTopics(saved.topics, existing).map((t) => t.id), [good.id], '選ばない');
+  assert.equal(countUnusedTopics(existing, saved.topics), topics.length + 1);
+  const rec = JSON.parse(ops.files.get(await recordTopicsRun(ops, r, { now: NOW })).body);
+  assert.equal(rec.retiredCount, 3);
+  // 2回目は何も変えない
+  const before = ops.files.get(AUTO_TOPICS_PATH).body;
+  const r2 = await replenishTopics({ ops, client, facts, existing, now: NOW, log: quiet });
+  assert.deepEqual(r2.retired, []);
+  assert.equal(ops.files.get(AUTO_TOPICS_PATH).body, before);
+  // 足す回では retired の題材とも比べる（同じ検索語・id を足さない）。プロンプトには retired の切り口を見せない
+  const low = topicsSetup();
+  await low.ops.create(AUTO_TOPICS_PATH, before, 'application/json');
+  const fixed = { ...bad('竹皮で包むわけ'), angle: '蒲焼を竹皮に載せて渡すことを、事実の範囲で説明する。理由は書かない。' };
+  const client3 = fakeClient({ topics: () => [fixed, ...GOOD_TOPICS] });
+  const r3 = await replenishTopics({ ops: low.ops, client: client3, facts, existing: await low.store.listExisting(), now: NOW, maxCalls: 1, log: quiet });
+  assert.equal(r3.status, 'added', r3.reason);
+  assert.match(r3.rejected.find((x) => x.title === fixed.title).reasons.join(' / '), /既存の「竹皮 包む 意味」/);
+  assert.ok(!r3.added.some((t) => t.id === badAngle.id));
+  const prompt3 = client3.calls[0].params.messages[0].content;
+  assert.ok(prompt3.includes('竹皮で包むわけ／検索語「竹皮 包む 意味」／（使わないことにした題材）'));
+  assert.ok(!prompt3.includes(badAngle.angle.slice(0, 20)));
+  assert.equal(JSON.parse(low.ops.files.get(AUTO_TOPICS_PATH).body).topics.length, 5 + r3.added.length);
+});
+
+// 中心の語が1語の検索語（「国産うなぎ とは 違い」）では、その語を含む検索語を重なりにしない／2語以上なら重なり
+await test('検索語の重なり：中心の語（問いの形の語を除く）は2語以上のときだけ比べる', () => {
+  const ctx = (intents) => ({ facts, usedIds: new Set(), intents, titles: [] });
+  const c = (intent) => ({ category: 'unagi', title: '試験の題名です', intent, searchIntent: '試験の検索意図の説明です', angle: '試験の切り口。一般的な説明をする。', factsUsed: ['F1'] });
+  assert.deepEqual(checkTopicCandidate(c('うなぎ 肝吸い 作り方'), ctx(['国産うなぎ とは 違い'])), []);
+  assert.deepEqual(checkTopicCandidate(c('国産うなぎ 見分け方'), ctx(['国産うなぎ とは 違い'])), [], '1語の中心は比べない（題名の近さとプロンプトで止める）');
+  assert.match(checkTopicCandidate(c('うなぎ 蒲焼 白焼き 違い'), ctx(['うなぎ 蒲焼 とは'])).join(), /重なります/);
+  assert.match(checkTopicCandidate(c('焼き鳥 温め直し'), ctx(['焼き鳥 持ち帰り 温め方'])).join(), /重なります/, '温め直し＝温め方');
+  assert.deepEqual(checkTopicCandidate(c('うなぎ 白焼き 注文'), ctx(['うなぎ 白焼き 食べ方'])), []);
 });
 
 await test('題材の生成の失敗：failed の記録・何も保存しない・鍵は消える／記事の回は no-topic で失敗（記事なし）', async () => {

@@ -87,8 +87,12 @@ export const PAGE_KEYWORDS = [
     title: '持ち帰り・全国発送について｜和歌山市のテイクアウト',
     owns: [['発送'], ['通販'], ['取り寄せ'], ['配送'], ['和歌山', '持ち帰り']],
   },
-  { path: '/seasonal', title: '季節の一品｜クリスマスチキン・土用の丑の日のご用意', owns: [['クリスマスチキン', '和歌山'], ['クリスマスチキン', '予約']] },
-  { path: '/access', title: '店舗・アクセス｜和歌山市南大工町20（フォルテワジマ西隣）', owns: [['アクセス'], ['営業時間'], ['定休日'], ['駐車場'], ['行き方']] },
+  { path: '/seasonal', title: '季節の一品｜クリスマスチキン・土用の丑の日のご用意', owns: [['クリスマスチキン', '和歌山'], ['クリスマスチキン', '予約'], ['土用の丑の日', '予約']] },
+  {
+    path: '/access',
+    title: '店舗・アクセス｜和歌山市南大工町20（フォルテワジマ西隣）',
+    owns: [['アクセス'], ['営業時間'], ['定休日'], ['駐車場'], ['行き方'], ['場所'], ['立地'], ['最寄り'], ['道順']],
+  },
   { path: '/faq', title: 'よくあるご質問｜営業時間・予約・鰻の価格・全国発送', owns: [['よくある質問'], ['faq']] },
   { path: '/about', title: '店と仕事のこと｜明治創業、和歌山市南大工町の老舗', owns: [['トリハル', '歴史'], ['明治創業']] },
 ];
@@ -105,7 +109,17 @@ export const TOPIC_BANNED = [
   { re: /効能|ダイエット|カロリー|ビタミン|コラーゲン|美容|免疫|健康/, msg: '健康・効能に触れています' },
   { re: /イートイン|座席|宴会|食べ放題|飲み放題/, msg: '店内飲食に触れています' },
   { re: /何人前|人数分|一人あたり|何本|何尾/, msg: '分量の目安に触れています' },
+  // 2026-12-07 の最初の実行で、「品質につながる」「焼き手の判断と経験」「持ち帰りのための工夫」のような切り口が出た。
+  // 事実の一覧に無い店の理由・手順を、書き手に推測させることになる（記事の事実確認で落ちる）
+  {
+    re: /工夫|こだわり|秘訣|技術|技量|職人の(手|技|経験|判断|勘)|焼き手の|経験と勘|品質|鮮度|新鮮さ/,
+    msg: '事実の一覧に無い店の工夫・技術・品質を、書き手に推測させる切り口です',
+  },
+  { re: /チャンス|お得|お見逃し|今だけ/, msg: '販促の言い方です' },
 ];
+
+/** 題名だけで弾く、事実の一覧より強い言い方（「秘伝のタレを毎日、継ぎ足す」など。毎朝捌くのは事実なので「毎朝」は弾かない） */
+export const TITLE_BANNED = /毎日|いつでも|必ず|確実|常に/;
 
 /* ───────────── 表記をそろえる ───────────── */
 
@@ -121,17 +135,49 @@ export function normWord(w) {
     .replace(/白焼き?/g, '白焼き');
 }
 
+/** 同じものを指す語（1語まるごと置きかえる。「正月 うなぎ 焼き鳥」と「年末年始 うなぎ 焼き鳥」を同じ検索意図とみなす） */
+const TOKEN_SYNONYMS = {
+  正月: '年末年始',
+  お正月: '年末年始',
+  年末: '年末年始',
+  年始: '年末年始',
+  大晦日: '年末年始',
+  骨: '骨せんべい',
+  中骨: '骨せんべい',
+  焼き直し: '温め方',
+  温め直し: '温め方',
+  あたため方: '温め方',
+  あたため直し: '温め方',
+};
+
 /** 検索語の語の集まり（空白で分ける） */
 export function intentWords(intent) {
   return new Set(
     String(intent)
       .split(/[\s　]+/)
       .map(normWord)
-      .filter(Boolean),
+      .filter(Boolean)
+      .map((w) => TOKEN_SYNONYMS[w] ?? w),
   );
 }
 
+/** 問いの形を表すだけの語（「とは」「違い」「理由」など）。検索意図の中心を比べるときは除く */
+const QUESTION_WORDS = new Set([
+  'とは', '違い', '理由', '意味', '由来', '特徴', '種類', 'コツ', 'おすすめ', '選び方', '方法', '仕事', 'なぜ', '何',
+  '魅力', '楽しみ方', '基本', 'ポイント', '知識', '場所', '立地', '見分け方', '注意点', '話',
+]);
+
+/** 検索語の中心の語（問いの形の語を除く）。「焼き鳥 タレ 塩 違い」と「焼き鳥 塩 タレ 選び方」は同じ中心 */
+export function coreWords(intent) {
+  return new Set([...intentWords(intent)].filter((w) => !QUESTION_WORDS.has(w)));
+}
+
 const subset = (a, b) => a.size > 0 && [...a].every((w) => b.has(w));
+/**
+ * 中心の語どうしの重なり。小さいほうが2語以上のときだけ見る（「国産うなぎ とは 違い」の中心は「国産うなぎ」1語で、
+ * 1語の中心まで比べると、その語を含む検索語がすべて重なりになる）
+ */
+const coreOverlap = (a, b) => Math.min(a.size, b.size) >= 2 && (subset(a, b) || subset(b, a));
 
 /** 打ち消しの文（「〜は書かない」「断定しない」など、書き手への注意書き） */
 const NEGATED = /書かない|触れない|断定しない|断定せず|断定を避け|言い切らない|扱わない|しない|せず|ではなく|ではない|避け|控え/;
@@ -205,11 +251,19 @@ ${facts.forbidden.map((f) => `- ${f}`).join('\n')}
   それを「トリハルではこうしている」とする切り口にしない。
 - 健康・栄養・効能、口コミや評判、他の店や周辺の施設、産地や仕入れ先の具体名、分量の目安（何人で何尾など）は題材にしない。
 - 1つの検索語（検索意図）には1つのページだけを当てる。サイトのページが受け持つ検索語と、すでにある題材・記事の検索語は使わない。
+- すでにある題材・記事と同じ内容を、別の言い方にした題材は出さない（例：「継ぎ足しのタレとは」があるので「秘伝のタレを継ぎ足す」は出さない。
+  「年末年始のごちそう」があるので「お正月の食卓」は出さない。「焼き鳥のタレと塩」があるので「塩とタレの選び方」は出さない）。
+- 店の仕事（毎朝捌く・焼き場・継ぎ足しのタレ・竹皮・ショーケース・骨せんべい・店の場所）は、すでにある題材で書いている。
+  新しい題材は、一般的な料理・食材・部位・行事・和歌山の土地の知識を中心にし、店の事実は記事の中で1〜2か所、上の一覧の言葉のとおりに触れる形にする。
+- 店の工夫・こだわり・技術・品質・鮮度や、店がなぜそうしているかを、書き手に推測させる切り口にしない（上の一覧に無いことを書かせることになる）。
+- 題名に「毎日」「いつでも」「必ず」など、上の事実より強い言い方を入れない。
 - 店の口調：老舗の静かな自信。大げさな広告表現（究極・絶品・最高品質・至高・極上など）は使わない。`;
 }
 
 function buildTopicsUserPrompt({ date, existingPosts, staticTopics, autoTopics, failures, accepted, want }) {
-  const line = (t) => `- ${t.title}／検索語「${t.intent}」`;
+  // 切り口も渡す（題名だけだと、同じ内容を別の言い方にした題材が出る。2026-12-07 の最初の実行）
+  // retired（使わないことにした題材）は、切り口を見せない（通らなかった切り口をまねさせない）
+  const line = (t) => `- ${t.title}／検索語「${t.intent}」／${t.retired ? '（使わないことにした題材）' : String(t.angle ?? '').slice(0, 70)}`;
   const recentFailures = failures.slice(-20);
   return `今日は ${date}（日本時間。季節は${seasonOf(date)}）です。トリハルの読みものの新しい題材を ${want} 個考えてください。
 
@@ -232,6 +286,7 @@ ${recentFailures.map((f) => `- ${f.title ?? ''}／検索語「${f.intent ?? ''}�
 
 ## 弾かれる表現（題名・検索語・切り口に使わない）
 ${[...BANNED, ...TOPIC_BANNED].map((b) => `- ${b.msg}`).filter((v, i, a) => a.indexOf(v) === i).join('\n')}
+- 題名に、事実の一覧より強い言い方（毎日・いつでも・必ず・確実・常に）
 
 ## 1つの題材の形（JSON の各項目）
 - category: 上の5つのどれか
@@ -274,14 +329,19 @@ export function checkTopicCandidate(c, ctx) {
   if (!/^[a-z0-9-]+$/.test(id)) errors.push(`id「${id}」が URL に使えない形です`);
   if (ctx.usedIds.has(id)) errors.push(`id「${id}」はすでに使われています`);
 
-  // 検索語：既存の検索語と同じ・含む・含まれる組み合わせは、同じ検索意図（1つの検索意図＝1つの URL）
+  // 検索語：既存の検索語と同じ・含む・含まれる組み合わせは、同じ検索意図（1つの検索意図＝1つの URL）。
+  // 問いの形の語（とは・違い・選び方など）を除いた中心の語でも比べる（「焼き鳥 塩 タレ 選び方」は「焼き鳥 タレ 塩 違い」と同じ）
+  const core = coreWords(intent);
   for (const other of ctx.intents) {
     const ow = intentWords(other);
-    if (subset(ow, words) || subset(words, ow)) {
+    const oc = coreWords(other);
+    if (subset(ow, words) || subset(words, ow) || coreOverlap(oc, core)) {
       errors.push(`検索語が既存の「${other}」と重なります`);
       break;
     }
   }
+  // 題名：事実の一覧より強い言い方
+  if (TITLE_BANNED.test(title)) errors.push('題名が事実の一覧より強い言い方です（毎日・いつでも・必ず など）');
   // サイトのページが受け持つ検索語
   const tokens = [...words];
   for (const p of PAGE_KEYWORDS) {
@@ -369,6 +429,36 @@ export function screenCandidates(candidates, { facts, existingPosts, autoTopics,
   return { accepted, rejected };
 }
 
+/**
+ * 前に足した題材を、いまの確かめでもう一度見る（確かめを強めたとき、前に足した題材にも効かせる）。
+ * まだ書いていない・retired でない題材を古い順に、用意した題材・記事・それより古い足した題材と比べる。
+ * 通らない題材の一覧（id・題名・理由）を返す。呼ぶ側は retired の印を付けるだけで、消さない
+ */
+export function rescreenAutoTopics(autoTopics, { facts, existingPosts }) {
+  const usedIntents = new Set(existingPosts.map((p) => p.intent).filter(Boolean));
+  const usedSlugs = new Set(existingPosts.map((p) => p.slug));
+  const usedIds = new Set([...usedSlugs, ...topics.map((t) => topicId(t))]);
+  const intents = [...existingPosts.map((p) => p.intent), ...topics.map((t) => t.intent)].filter(Boolean);
+  const titles = [...existingPosts.map((p) => p.title), ...topics.map((t) => t.title)].filter(Boolean);
+  const retire = [];
+  const ordered = [...autoTopics]
+    .filter((t) => t && typeof t === 'object' && !t.retired)
+    .sort((a, b) => (String(a.createdAt ?? '') < String(b.createdAt ?? '') ? -1 : String(a.createdAt ?? '') > String(b.createdAt ?? '') ? 1 : 0));
+  for (const t of ordered) {
+    // 書いた題材は記事として比べる側にいる（ここでは見ない）
+    if (usedIntents.has(t.intent) || usedSlugs.has(topicId(t))) continue;
+    const reasons = checkTopicCandidate(t, { facts, usedIds, intents, titles });
+    if (reasons.length > 0) {
+      retire.push({ id: topicId(t), title: t.title, intent: t.intent, reasons });
+      continue;
+    }
+    usedIds.add(topicId(t));
+    intents.push(t.intent);
+    titles.push(t.title);
+  }
+  return retire;
+}
+
 /* ───────────── Claude に候補を出させる ───────────── */
 
 async function askCandidates(client, { model, facts, want, signal, ...ctx }) {
@@ -421,6 +511,7 @@ async function askCandidates(client, { model, facts, want, signal, ...ctx }) {
  *   rejected?: any[];
  *   candidates?: number;
  *   errors?: string[];
+ *   retired?: any[];
  * }} TopicsRunResult
  */
 
@@ -450,7 +541,9 @@ export async function replenishTopics({
   const date = todayJst(now);
   const base = { date, model, trigger };
   const usage = { input_tokens: 0, output_tokens: 0 };
-  const done = (r) => ({ ...base, usage, ...r, seconds: Math.round((Date.now() - started) / 1000) });
+  /** 前に足した題材のうち、いまの確かめに通らず retired にしたもの */
+  let retired = [];
+  const done = (r) => ({ ...base, usage, retired, ...r, seconds: Math.round((Date.now() - started) / 1000) });
 
   const lock = await acquireBlobLock(ops, TOPICS_LOCK_PATH, randomUUID(), '題材を足す実行が進行中です');
   if (!lock.ok) return done({ status: 'skipped', reason: lock.reason, calls: 0 });
@@ -464,8 +557,28 @@ export async function replenishTopics({
   let unusedAfter = null;
   try {
     // 読めない（壊れた）topics-auto.json は上書きしない（足した題材を消さないため）→ 失敗にする
-    const autoTopics = await readAutoTopics(ops);
+    const autoAll = await readAutoTopics(ops);
     const failures = await readTopicFailures(ops);
+    // 確かめを強めたとき、前に足した題材にも効かせる：通らない題材に retired の印を付ける（消さない。鍵を持っている間に書く）
+    retired = rescreenAutoTopics(autoAll, { facts, existingPosts: existing });
+    const retiredAt = new Date().toISOString();
+    const reasonsById = new Map(retired.map((r) => [r.id, r.reasons]));
+    const markRetired = (t) => (t && typeof t === 'object' && !t.retired && reasonsById.has(topicId(t)) ? { ...t, retired: { at: retiredAt, reasons: reasonsById.get(topicId(t)) } } : t);
+    if (retired.length > 0) {
+      await updateJsonState(ops, AUTO_TOPICS_PATH, (cur) => {
+        const list = Array.isArray(cur?.topics) ? cur.topics : [];
+        return {
+          ...(cur && typeof cur === 'object' ? cur : {}),
+          version: 1,
+          topics: list.map(markRetired),
+        };
+      });
+      log.log(`前に足した題材のうち ${retired.length} 個が、いまの確かめに通らないため使わないことにしました（retired の印。消してはいません）`);
+    }
+    // 数える・選ぶのは retired でない題材だけ。候補と比べる・プロンプトに「すでにある題材」として渡すのは retired も含めた全部
+    // （同じ id・同じ検索語は保存のときに足さないので、retired と重なる候補は確かめの段階で落とす）
+    const autoMarked = autoAll.filter((t) => t && typeof t === 'object').map(markRetired);
+    const autoTopics = autoMarked.filter((t) => !t.retired);
     unusedBefore = countUnusedTopics(existing, autoTopics, failures);
     if (!force && unusedBefore >= minUnused) {
       return done({
@@ -496,7 +609,7 @@ export async function replenishTopics({
           date,
           existingPosts: existing,
           staticTopics,
-          autoTopics,
+          autoTopics: autoMarked,
           failures,
           accepted: added,
           signal: Number.isFinite(deadline) ? AbortSignal.timeout(Math.max(1000, deadline - Date.now())) : undefined,
@@ -504,7 +617,7 @@ export async function replenishTopics({
         usage.input_tokens += r.usage.input_tokens;
         usage.output_tokens += r.usage.output_tokens;
         candidatesCount += r.candidates.length;
-        const s = screenCandidates(r.candidates, { facts, existingPosts: existing, autoTopics: [...autoTopics, ...added], now });
+        const s = screenCandidates(r.candidates, { facts, existingPosts: existing, autoTopics: [...autoMarked, ...added], now });
         added.push(...s.accepted);
         rejected.push(...s.rejected);
         log.log(`題材の候補 ${r.candidates.length} 個のうち ${s.accepted.length} 個が通りました（${calls} 回目）`);
@@ -583,6 +696,7 @@ export async function recordTopicsRun(ops, result, { now = new Date(), log: line
     ...result,
     addedCount: result.added?.length ?? 0,
     rejectedCount: result.rejected?.length ?? 0,
+    retiredCount: result.retired?.length ?? 0,
     acceptedTitles: (result.added ?? []).map((t) => t.title),
     ...(lines ? { log: lines } : {}),
   };
