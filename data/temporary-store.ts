@@ -8,6 +8,11 @@ import { jpDate, jstEndOf, jstStartOf } from '@/lib/jst';
  *   「仮店舗での営業のお知らせお願い致します。住所は和歌山市駿河町2です。
  *     年内は通常通り今の場所で営業して、1月中旬仮店舗が完成でき次第営業再開致します。
  *     その際はホームページ又はInstagramでお知らせ致します。」
+ * 2026年12月16日に届いた案内による：
+ *   「2027年夏頃新店舗が完成次第、今営業している和歌山市南大工町20（フォルテワジマさんの西隣）に
+ *     戻ってくる事ホームページにお願い致します」
+ *   → どの時期のお知らせにも「2027年夏ごろ、新しい店舗が完成しだい南大工町に戻る」を添える
+ *     （本文の最後の行と、よくあるご質問の答え）。returnExpectedThrough を過ぎたら「夏ごろ」を外す
  *
  * ── 出る場所 ──────────────────────────────
  *  - すべてのページの最上部の細い帯（スクロールすると隠れる）
@@ -27,6 +32,10 @@ import { jpDate, jstEndOf, jstStartOf } from '@/lib/jst';
  *
  * ── 営業再開の日にちが決まったら ──────────────────
  * reopensOn に 'YYYY-MM-DD' を入れるだけで、すべての場所が「1月〇日（〇）から」に変わります。
+ *
+ * ── 南大工町に戻ったら ─────────────────────────
+ * 戻った日の前日を noticeThrough に入れて、このお知らせを終えます（住所は南大工町20のままなので、
+ * 仮店舗のあいだに data/shop.ts などを仮店舗に直していたら、元に戻します）。
  *
  * このファイルが受け持つのは「お知らせ」だけで、住所そのものは切り替えません。
  * 仮店舗で営業を始めたら、data/shop.ts（住所・目印・地図）、verified-facts.json、
@@ -53,6 +62,10 @@ type TemporaryStore = {
    * 再開前（休業中）は、この日を過ぎても消えない。
    */
   noticeThrough: string | null;
+  /** 新しい店舗が完成して、南大工町（今と同じ住所）に戻る時期の目安。店舗の案内のまま */
+  returnExpected: string;
+  /** 戻る目安の最後の日。過ぎたら目安を外して「新しい店舗の完成後」とだけ書く */
+  returnExpectedThrough: string;
 };
 
 export const temporaryStore: TemporaryStore = {
@@ -62,10 +75,12 @@ export const temporaryStore: TemporaryStore = {
   expectedThrough: '2027-01-20',
   reopensOn: null,
   noticeThrough: null,
+  returnExpected: '2027年夏ごろ',
+  returnExpectedThrough: '2027-09-30',
 };
 
 export type TemporaryStoreStep = {
-  /** 「年内」「1月中旬」「1月15日（金）から」 */
+  /** 「年内」「1月中旬」「1月15日（金）から」「2027年夏ごろ」 */
   when: string;
   /** 日にちが決まっているときの <time dateTime>（YYYY-MM-DD） */
   dateTime?: string;
@@ -112,11 +127,31 @@ const PAST_STORE = 'これまでの店舗';
  */
 export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNotice | null {
   const t = now.getTime();
-  const { address, currentStoreThrough, expected, expectedThrough, reopensOn, noticeThrough } =
-    temporaryStore;
+  const {
+    address,
+    currentStoreThrough,
+    expected,
+    expectedThrough,
+    reopensOn,
+    noticeThrough,
+    returnExpected,
+    returnExpectedThrough,
+  } = temporaryStore;
   const town = shop.address.town;
   const place = `仮店舗（${address}）`;
   const base = { title: TITLE, address, anchor: ANCHOR, href: `/access#${ANCHOR}` };
+
+  // 新しい店舗が完成したら、南大工町の同じ住所に戻る（どの時期にも添える）
+  const home = `${shop.address.city}${shop.address.street}（${shop.landmark}）`;
+  /** 戻る時期の目安。目安の時期を過ぎたら出さない */
+  const returnSoon = t < jstEndOf(returnExpectedThrough) ? returnExpected : null;
+  /** 本文の行。年内は「今の場所」で足りる。年明けからは住所を添える */
+  const returnStep = (stillHere: boolean): TemporaryStoreStep => ({
+    when: returnSoon ?? '新しい店舗の完成後',
+    text: `${returnSoon !== null ? '新しい店舗が完成しだい、' : ''}${town}の${stillHere ? '今の場所' : '元の場所'}に戻って営業いたします。`,
+    ...(stillHere ? {} : { note: home }),
+  });
+  const returnFaq = `${returnSoon !== null ? `${returnSoon}、` : ''}新しい店舗が完成しだい、${home}に戻って営業いたします。`;
 
   // 3. 仮店舗で営業を再開したあと
   if (reopensOn !== null && t >= jstStartOf(reopensOn)) {
@@ -133,10 +168,11 @@ export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNoti
           dateTime: reopensOn,
           text: '仮店舗で営業しています。',
         },
+        returnStep(false),
       ],
       summary,
       short: '仮店舗で営業しています',
-      faq: { q: FAQ_Q, a: summary },
+      faq: { q: FAQ_Q, a: summary + returnFaq },
       followUp: [],
       currentStoreLabel: PAST_STORE,
     };
@@ -167,6 +203,7 @@ export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNoti
           note: `${shop.address.city}${shop.address.street}（${shop.landmark}）`,
         },
         reopenStep,
+        returnStep(true),
       ],
       summary:
         date !== null
@@ -179,7 +216,8 @@ export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNoti
           `年内は、これまでどおり${town}の店舗（${shop.landmark}）で営業いたします。` +
           (date !== null
             ? `${date}からは、${place}で営業を再開いたします。`
-            : `${soon !== null ? `${soon}に` : ''}${place}が完成しだい、そちらで営業を再開いたします。${ANNOUNCE}`),
+            : `${soon !== null ? `${soon}に` : ''}${place}が完成しだい、そちらで営業を再開いたします。${ANNOUNCE}`) +
+          returnFaq,
       },
       followUp,
       currentStoreLabel: '現店舗',
@@ -194,11 +232,14 @@ export function temporaryStoreNotice(now: Date = new Date()): TemporaryStoreNoti
   return {
     ...base,
     phase: 'closed',
-    steps: [{ when: 'ただいま', text: 'お休みをいただいています。' }, reopenStep],
+    steps: [{ when: 'ただいま', text: 'お休みをいただいています。' }, reopenStep, returnStep(false)],
     summary: `ただいまお休みをいただいています。${reopen}`,
     // スマホの帯は幅 360px でも切れない長さに（全角15字ほど）
     short: date !== null ? `${date}から仮店舗で再開` : '仮店舗の完成までお休みします',
-    faq: { q: FAQ_Q, a: `ただいまお休みをいただいています。${reopen}${date !== null ? '' : ANNOUNCE}` },
+    faq: {
+      q: FAQ_Q,
+      a: `ただいまお休みをいただいています。${reopen}${date !== null ? '' : ANNOUNCE}${returnFaq}`,
+    },
     followUp,
     currentStoreLabel: PAST_STORE,
   };
