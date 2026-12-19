@@ -2,7 +2,7 @@ import Link from 'next/link';
 import Image from 'next/image';
 import Reveal from '@/components/ui/Reveal';
 import SectionLabel from '@/components/ui/SectionLabel';
-import { seasonalEmptyMessage, seasonalIntro, visibleSeasonalItems, type SeasonalItem } from '@/data/seasonal';
+import { seasonalEmptyMessage, seasonalIntro, visibleSeasonalItems, withTax, type SeasonalItem } from '@/data/seasonal';
 
 const statusLabel: Record<SeasonalItem['status'], string> = {
   onsale: '販売中',
@@ -91,12 +91,20 @@ export default function SeasonalSection({ compact = false }: { compact?: boolean
                           </div>
                         )}
                         <div className="flex gap-3">
-                          <dt className="opacity-60">価格</dt>
-                          <dd className={item.price !== null ? 'tabular-nums' : ''}>
-                            {item.price !== null
-                              ? `${item.price.toLocaleString()}円（税込）`
-                              : '決まり次第お知らせします'}
-                          </dd>
+                          <dt className="shrink-0 opacity-60">価格</dt>
+                          {item.prices ? (
+                            <dd className="space-y-1 tabular-nums">
+                              {item.prices.map((p) => (
+                                <p key={p.label}>
+                                  {p.label}　
+                                  <span className="inline-block">{p.amount.toLocaleString()}円＋税</span>
+                                  <span className="inline-block">（税込{withTax(p.amount).toLocaleString()}円）</span>
+                                </p>
+                              ))}
+                            </dd>
+                          ) : (
+                            <dd>決まり次第お知らせします</dd>
+                          )}
                         </div>
                       </dl>
                     </div>

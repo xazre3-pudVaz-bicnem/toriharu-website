@@ -13,7 +13,8 @@
  *  写真は public/photos/ に置いて、image に '/photos/ファイル名' を書きます。
  *  写真が無い場合は image: null。レイアウトは崩れません。
  *
- *  価格が確定していない場合は price: null にしてください。
+ *  価格は prices に、サイズごとの税抜価格を書きます（税込価格は自動で計算して並べて出します）。
+ *  価格が確定していない場合は prices: null にしてください。
  *  （確認できていない価格は表示しない方針です）
  *
  * 季節商品がひとつも無い期間でも、ページは「今は季節商品の販売はありません」と
@@ -22,6 +23,13 @@
  */
 
 export type SeasonalStatus = 'onsale' | 'upcoming' | 'ended' | 'draft';
+
+export type SeasonalPrice = {
+  /** サイズなどの区分（例: '普通サイズ'）*/
+  label: string;
+  /** 税抜価格（円） */
+  amount: number;
+};
 
 export type SeasonalItem = {
   slug: string;
@@ -33,8 +41,8 @@ export type SeasonalItem = {
   body?: string;
   /** 販売期間の表示用テキスト（例: '7月中旬〜8月上旬'）*/
   period: string | null;
-  /** 税込価格。未確定は null */
-  price: number | null;
+  /** サイズごとの税抜価格。未確定は null */
+  prices: SeasonalPrice[] | null;
   /** '/photos/xxx.jpg' 形式。無ければ null */
   image: string | null;
   /** 画像の説明（alt）。image がある場合は必ず書く */
@@ -50,14 +58,21 @@ export const seasonalItems: SeasonalItem[] = [
       '骨付きの鶏もも肉を、紀州備長炭で生から焼き上げます。味付けは塩胡椒のみ。毎年この時期だけのご用意です。',
     body: `下焼きをせず、生の状態から炭火にかけます。時間はかかりますが、そのぶん皮は香ばしく、骨のまわりまで火が通ります。
 味は塩胡椒だけ。鶏の味がそのまま出るので、素材と焼き加減だけで決まります。
-ご予約はまもなく承ります。価格は仕入れが決まり次第、こちらでお知らせいたします。数に限りがございますので、お早めにご相談ください。`,
+ご予約はまもなく承ります。数に限りがございますので、お早めにご相談ください。`,
     period: '12月（ご予約はまもなく開始）',
-    price: null,
+    prices: [
+      { label: '普通サイズ', amount: 1100 },
+      { label: '大きめサイズ', amount: 1150 },
+    ],
     image: '/photos/christmas-chicken.jpg',
     imageAlt: '塩胡椒をふった骨付きの鶏もも肉を、紀州備長炭の炭火で焼き上げているところ',
     status: 'upcoming',
   },
 ];
+
+/** 持ち帰りの飲食料品にかかる消費税（軽減税率 8%）。1円未満は切り捨て */
+const TAX_PERCENT = 8;
+export const withTax = (amount: number) => Math.floor((amount * (100 + TAX_PERCENT)) / 100);
 
 export const visibleSeasonalItems = seasonalItems.filter((i) => i.status !== 'draft');
 export const onSaleSeasonalItems = seasonalItems.filter((i) => i.status === 'onsale');
