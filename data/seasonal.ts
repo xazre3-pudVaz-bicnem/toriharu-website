@@ -6,6 +6,7 @@
  * /seasonal ページ、sitemap に自動で反映されます。
  *
  *  status: 'onsale'   … 販売中として表示
+ *          'reserving' … 「ご予約受付中」として表示
  *          'upcoming' … 「まもなく」として表示
  *          'ended'    … 販売終了。過去の品として控えめに表示
  *          'draft'    … 画面には一切出さない（下書き）
@@ -22,7 +23,7 @@
  * ───────────────────────────────────────────
  */
 
-export type SeasonalStatus = 'onsale' | 'upcoming' | 'ended' | 'draft';
+export type SeasonalStatus = 'onsale' | 'reserving' | 'upcoming' | 'ended' | 'draft';
 
 export type SeasonalPrice = {
   /** サイズなどの区分（例: '普通サイズ'）*/
@@ -58,15 +59,15 @@ export const seasonalItems: SeasonalItem[] = [
       '骨付きの鶏もも肉を、紀州備長炭で生から焼き上げます。味付けは塩胡椒のみ。毎年この時期だけのご用意です。',
     body: `下焼きをせず、生の状態から炭火にかけます。時間はかかりますが、そのぶん皮は香ばしく、骨のまわりまで火が通ります。
 味は塩胡椒だけ。鶏の味がそのまま出るので、素材と焼き加減だけで決まります。
-ご予約はまもなく承ります。数に限りがございますので、お早めにご相談ください。`,
-    period: '12月（ご予約はまもなく開始）',
+ご予約を承っております。数に限りがございますので、お電話または店頭でお早めにご相談ください。`,
+    period: '12月',
     prices: [
       { label: '普通サイズ', amount: 1100 },
       { label: '大きめサイズ', amount: 1150 },
     ],
     image: '/photos/christmas-chicken.jpg',
     imageAlt: '塩胡椒をふった骨付きの鶏もも肉を、紀州備長炭の炭火で焼き上げているところ',
-    status: 'upcoming',
+    status: 'reserving',
   },
 ];
 

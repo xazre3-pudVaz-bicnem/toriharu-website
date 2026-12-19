@@ -14,7 +14,7 @@ import { shop } from '@/data/shop';
 export const metadata: Metadata = buildMetadata({
   title: '季節の一品｜クリスマスチキン・土用の丑の日のご用意',
   description:
-    '和歌山市南大工町のトリハルの季節限定商品。紀州備長炭で生から焼き上げるクリスマスチキン（骨付きもも肉・塩胡椒のみ）のご予約をまもなく承ります。土用の丑の日やお盆、年末年始のご用意もご案内しています。',
+    '和歌山市南大工町のトリハルの季節限定商品。紀州備長炭で生から焼き上げるクリスマスチキン（骨付きもも肉・塩胡椒のみ）のご予約を承っています。土用の丑の日やお盆、年末年始のご用意もご案内しています。',
   path: '/seasonal',
   ogImage: '/photos/christmas-chicken.jpg',
 });

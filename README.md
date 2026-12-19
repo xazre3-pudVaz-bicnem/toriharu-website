@@ -70,6 +70,7 @@ data/
 `/seasonal` に自動で反映されます。
 
 - `status: 'onsale'` … 販売中
+- `status: 'reserving'` … ご予約受付中
 - `status: 'upcoming'` … まもなく
 - `status: 'ended'` … 販売終了（控えめに表示）
 - `status: 'draft'` … 画面に出さない

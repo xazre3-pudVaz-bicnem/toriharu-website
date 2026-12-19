@@ -6,6 +6,7 @@ import { seasonalEmptyMessage, seasonalIntro, visibleSeasonalItems, withTax, typ
 
 const statusLabel: Record<SeasonalItem['status'], string> = {
   onsale: '販売中',
+  reserving: 'ご予約受付中',
   upcoming: 'まもなく',
   ended: '販売終了',
   draft: '',
